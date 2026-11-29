@@ -320,10 +320,22 @@ class DocContext:
             style = style.base_style
         return None, None
 
-    def para_spacing_lines(self, para):
-        """段前/段后：“行”值（1/100 行）与磅值。返回 (beforeLines, afterLines, beforePt, afterPt)。"""
+    def para_spacing_lines(self, para, use_style=True):
+        """段前/段后：“行”值（1/100 行）与磅值。返回 (beforeLines, afterLines, beforePt, afterPt)。
+
+        Word 里“0.5 行”常写在样式上（比如“标题 1”样式设 beforeLines=50），段落自身没有
+        w:spacing，所以段落取不到时要沿样式链向上找。
+        """
         pPr = para._element.find(qn("w:pPr"))
         sp = pPr.find(qn("w:spacing")) if pPr is not None else None
+        if sp is None and use_style:
+            style = para.style
+            while style is not None:
+                sp = style.element.find(qn("w:pPr")).find(qn("w:spacing")) \
+                    if style.element.find(qn("w:pPr")) is not None else None
+                if sp is not None:
+                    break
+                style = style.base_style
         if sp is None:
             return None, None, None, None
 
@@ -559,6 +571,7 @@ class Checker:
             "目录": {"size": 16.0, "east": "黑体", "align": "center", "bold": True},
             "参考文献": {"size": 15.0, "east": "黑体", "align": "center", "bold": False},
             "致谢": {"size": 15.0, "east": "黑体", "align": "center", "bold": False},
+            "鸣谢": {"size": 15.0, "east": "黑体", "align": "center", "bold": False},
             "附录": {"size": 15.0, "east": "黑体", "align": "center", "bold": False},
             "原创性声明": {"size": 15.0, "east": "黑体", "align": "center", "bold": True},
             "摘要": {"size": 15.0, "east": "黑体", "align": "center", "bold": True},
@@ -781,13 +794,15 @@ class Checker:
             label = self.para_label(i)
             special = self._special_heading(text) if lvl == 1 else None
             exp_size = special["size"] if special else EXPECT[f"h{lvl}"]["size"]
-            fonts, sizes = set(), set()
+            fonts, ascii_fonts, sizes = set(), set(), set()
             for r in para.runs:
                 if not r.text.strip():
                     continue
                 f = self.ctx.run_font(r, para)
                 if f.get("east"):
                     fonts.add(f["east"])
+                if f.get("ascii"):
+                    ascii_fonts.add(f["ascii"])
                 if f.get("size"):
                     sizes.add(f["size"])
                 if f.get("color"):
@@ -803,7 +818,13 @@ class Checker:
                              "第一/二/三层标题均为黑体（14pt/14pt/12pt）",
                              "选中标题→字体改为黑体；避免继承等线/Calibri", para)
             else:
-                bad_font = sorted(f for f in fonts if f not in (special["east"], "黑体-简"))
+                # 英文标题按“西文字体”判，中文标题按“中文字体”判；
+                # 取不到时说明是继承默认字体，不作判定（避免把 TNR 英文标题误判成黑体）
+                if special["east"] == "Times New Roman":
+                    judged = {f for f in ascii_fonts if f}
+                else:
+                    judged = {f for f in fonts if f}
+                bad_font = sorted(f for f in judged if f not in (special["east"], "黑体-简"))
                 if bad_font:
                     self.add("FT-01", WARNING, label,
                              f"“{text[:12]}”标题字体为 {','.join(bad_font)}，应为{special['east']}",
@@ -925,7 +946,10 @@ class Checker:
     def check_figures(self):
         figs = OrderedDict()
         sep_ok = {"auto": None, "dot": ".", "hyphen": "-"}[self.numbering]
+        roles = self.section_roles()
         for i, kind, cap in self.iter_kind("fig_caption"):
+            if roles.get(self.ctx.section_of.get(i, 0)) == "toc":
+                continue  # 目录/图目录里的“…… 5”行不是图题
             text = (cap.text or "").strip()
             m = RE_CAPTION.match(text)
             num = f"{m.group(2)}.{m.group(4)}"
@@ -946,13 +970,13 @@ class Checker:
             if any(abs(s - 10.5) > 0.25 for s in sizes):
                 self.add("FG-03", WARNING, label,
                          f"图题字号 {','.join(f'{s:g}' for s in sorted(sizes))}pt，应为五号(10.5pt)",
-                         "图题宋体五号、居中、单倍行距", "设为宋体五号")
+                         "图题宋体五号、居中、单倍行距", "设为宋体五号", cap)
             if fonts - {"宋体"}:
                 self.add("FG-03", WARNING, label, f"图题字体 {','.join(sorted(fonts))}，应为宋体",
-                         "图题宋体五号", "设为宋体五号")
+                         "图题宋体五号", "设为宋体五号", cap)
             if self.ctx.para_effective_align(cap) != WD_ALIGN_PARAGRAPH.CENTER:
                 self.add("FG-04", WARNING, label, "图题未居中",
-                         "图题整体居中置于图的下方", "对齐方式设为居中")
+                         "图题整体居中置于图的下方", "对齐方式设为居中", cap)
             if not (m.group(6) or "").strip():
                 self.add("FG-05", ERROR, label, "图题只有编号没有标题",
                          "每幅图均应有标题（图 x.y 空格 名称）", "补全图题文字", cap)
@@ -1043,6 +1067,8 @@ class Checker:
         for i, (kind, obj) in self.kinds.items():
             if kind != "table":
                 continue
+            if self.ctx.section_of.get(i, 0) == 0:
+                continue  # 封面里的表（题目/信息栏）是固定版式，不做题目、三线表等正文表格检查
             cap_idx = None
             for j in range(i - 1, max(-1, i - 4), -1):
                 if j in self.kinds and hasattr(self.ctx.blocks[j], "text"):
@@ -1121,6 +1147,43 @@ class Checker:
                 pass
         self.stats["表数量"] = len(tabs)
         self._check_sequence(tabs, "表", "FG-12")
+
+    def check_table_pagination(self):
+        """跨页表：首行是否设置“标题行重复”，续页是否标注“续表”。
+
+        无法真正分页，用行数作启发式：≥6 行要求设置标题行重复；≥10 行提示标注“续表”。
+        """
+        continued = any("续表" in (getattr(o, "text", "") or "")
+                        for k, o in self.kinds.values())
+        long_tables = 0
+        for i, (kind, obj) in self.kinds.items():
+            if kind != "table" or self.ctx.section_of.get(i, 0) == 0:
+                continue
+            try:
+                rows = len(obj.rows)
+            except Exception:
+                continue
+            if rows < 6:
+                continue
+            anchor = None
+            try:
+                anchor = obj.rows[0].cells[0].paragraphs[0]
+            except Exception:
+                pass
+            tr = obj.rows[0]._tr.find(qn("w:trPr"))
+            repeat = tr is not None and tr.find(qn("w:tblHeader")) is not None
+            if rows >= 10:
+                long_tables += 1
+            if not repeat:
+                self.add("FG-17", WARNING, f"第{i + 1}个块（表格 {rows} 行）",
+                         "首行没有设置“标题行重复”，表格跨页时表头会丢失",
+                         "跨页的表须每页重复表头，并在续页首行写“续表 x.y”",
+                         "选中首行→表格工具“布局”→“重复标题行”；续页首行加“续表 x.y”", anchor)
+        if long_tables and not continued:
+            self.add("FG-18", SUGGEST, "长表格",
+                     f"全文有 {long_tables} 张 ≥10 行的表，但没有出现“续表”字样",
+                     "跨页的表格在续页首行标注“续表 x.y”，并重复表头",
+                     "确认这些表是否跨页；跨页则在续页补“续表 x.y”（判定基于行数，需人工核对）")
 
     def _table_borders(self, table):
         info = {}
@@ -1314,14 +1377,55 @@ class Checker:
                 continue  # 目录标题本身不套“标题1”，否则会出现在目录里
             if not kind.startswith("heading"):
                 self.add("ST-22", WARNING, self.para_label(i),
-                         f"“{label}”没有套用“标题 1”样式，目录里不会出现，页眉也难自动对应",
-                         "各部分的标题统一用“标题 1”样式，正文标题用“标题 2/3”",
-                         "选中该行→应用“标题 1”，再更新目录域", obj)
+                         f"“{label}”用的是正文样式（不是“标题 1”），自动目录不会收录它",
+                         "官方模板的目录里是含“附 录 / 参考文献 / 致 谢”这些条目的：正文样式不会进自动目录，"
+                         "页眉也无法按“该节标题”自动对应",
+                         "若要自动目录：选中该行→应用“标题 1”，再更新目录域；若目录是手打的，本条可忽略",
+                         obj)
             if key == "鸣谢":
                 self.add("ST-23", SUGGEST, self.para_label(i),
                          "模板用“致 谢”，本文写成“鸣  谢”",
                          "格式模板与页眉均为“致 谢”",
                          "改成“致  谢”，并把页眉、目录一并更新", obj)
+
+    # ---------------- ST：目录条目格式 ----------------
+    def check_toc_format(self):
+        toc = [(i, o) for i, k, o in self.iter_kind("toc")]
+        if not toc:
+            return
+        bad_size, bad_bold, no_page = [], [], []
+        for i, para in toc:
+            text = (para.text or "").strip()
+            if not re.search(r"[IVXLC\d]\s*$", text):
+                no_page.append((i, para))
+            sizes, bolds = set(), []
+            for r in para.runs:
+                if not r.text.strip():
+                    continue
+                f = self.ctx.run_font(r, para)
+                if f.get("size"):
+                    sizes.add(f["size"])
+                bolds.append(bool(f.get("bold")))
+            if sizes and any(abs(s - 12.0) > 0.3 for s in sizes):
+                bad_size.append((i, para, sorted(sizes)))
+            # 一级条目（行首是数字且无小数点）应按模板加粗
+            if re.match(r"^\s*\d+\s+\S", text) and bolds and not any(bolds):
+                bad_bold.append((i, para))
+        if no_page:
+            self.add("ST-27", WARNING, "目录",
+                     f"{len(no_page)} 个目录条目后面没有页码",
+                     "目录每项后都要标明页码（与正文实际页码一致）",
+                     "用自动目录并更新域，或手工补页码", no_page[0][1])
+        if bad_size:
+            self.add("ST-27", WARNING, "目录",
+                     f"{len(bad_size)} 个目录条目字号不是小四（如 {','.join(f'{s:g}' for s in bad_size[0][2])}pt）",
+                     "目录：章节序号 Times New Roman 小四、章标题宋体加粗小四、其余宋体小四",
+                     "按模板统一目录字号为小四（12pt）", bad_size[0][1])
+        if bad_bold:
+            self.add("ST-27", SUGGEST, "目录",
+                     f"{len(bad_bold)} 个一级目录条目未加粗",
+                     "目录里“章的标题”用宋体加粗小四，其余宋体小四",
+                     "把这些条目设为加粗", bad_bold[0][1])
 
     # ---------------- ST：前置部分 / 目录 / 占位 / 代码 / 字数 ----------------
     def check_front_matter(self):
@@ -1380,8 +1484,9 @@ class Checker:
                      "目录列至三级标题，标题“目录”黑体三号加粗居中，每项标明页码",
                      "用“引用→目录”自动生成，不要手打")
         elif heads:
-            toc_text = re.sub(r"\s+", "", " ".join((self.ctx.blocks[i].text or "") for i in toc_lines))
-            missing = [t for _, t in heads if re.sub(r"\s+", "", t)[:14] not in toc_text]
+            toc_text = re.sub(r"\s+", "", " ".join((self.ctx.blocks[i].text or "") for i in toc_lines)).lower()
+            # 目录与标题比对时不区分大小写（“introduction”与目录里的“INTRODUCTION”视为一致）
+            missing = [t for _, t in heads if re.sub(r"\s+", "", t)[:14].lower() not in toc_text]
             if missing:
                 self.add("ST-08", WARNING, "目录",
                          f"{len(missing)} 个标题未出现在目录中（如“{missing[0][:20]}”）",
@@ -1482,16 +1587,132 @@ class Checker:
                      "本版官方模板封面已删除该行，不得自行添加",
                      "删除该行（答辩时间由学院统一填写在成绩评定页）", anchor)
         m = re.search(r"(\d{4})\s*届", blob)
+        # 届次可能只写在封面页的页眉（“2025届本科生毕业设计”），要一并算作“已写”
+        header_year = self._cover_header_year()
+        if not m and header_year:
+            m = re.match(r"(\d{4})", header_year)
         if not m:
             self.add("ST-19", WARNING, "封面",
-                     f"封面未写届次（左上角应为“{year}届本科生毕业设计”）",
+                     f"封面（含封面页页眉）未写届次（应为“{year}届本科生毕业设计”）",
                      f"本届为 {year} 届，封面与页眉的届次必须一致",
-                     f"改为“{year}届本科生毕业设计”", anchor)
+                     f"在封面页页眉改为“{year}届本科生毕业设计”", anchor)
         elif m.group(1) != year:
             self.add("ST-19", ERROR, "封面",
                      f"封面届次为“{m.group(1)}届”，本届应为“{year}届”",
                      "届次与页眉、封面必须统一到本届",
                      f"改为“{year}届本科生毕业设计”", anchor)
+
+        self.check_cover_fonts()
+
+    def _cover_header_year(self):
+        """封面页页眉里的届次（首页页眉与普通页眉都看）。"""
+        try:
+            sec = self.doc.sections[0]
+        except IndexError:
+            return None
+        for part in (getattr(sec, "first_page_header", None), getattr(sec, "header", None)):
+            if part is None:
+                continue
+            txt = " ".join(p.text for p in part.paragraphs)
+            m = re.search(r"(\d{4})\s*届", txt)
+            if m:
+                return m.group(1)
+        return None
+
+    def check_cover_fonts(self):
+        """封面三块文字的规定：中文题目 黑体加粗二号；英文题目 TNR 三号不加粗；个人信息 仿宋小三。"""
+        cover_blocks = [i for i, s in self.ctx.section_of.items() if s == 0]
+        paras = []
+        for i in sorted(cover_blocks):
+            block = self.ctx.blocks[i]
+            if hasattr(block, "text"):
+                paras.append((i, block))
+            else:
+                try:
+                    for row in block.rows:
+                        for cell in row.cells:
+                            for p in cell.paragraphs:
+                                if (p.text or "").strip():
+                                    paras.append((-1, p))
+                except Exception:
+                    pass
+        if not paras:
+            return
+        rules = [
+            ("中文题目", r"[\u4e00-\u9fff]{6,}", {"east": "黑体", "size": 22.0, "bold": True},
+             "中文题目：黑体、加粗、二号（22pt）"),
+            ("英文题目", r"^[A-Za-z][A-Za-z\s,:;\-]{12,}$",
+             {"ascii": "Times New Roman", "size": 16.0, "bold": False},
+             "英文题目：Times New Roman、三号（16pt）、不加粗"),
+        ]
+        info_re = re.compile(r"^(学生姓名|学号|所在学院|班级|所在专业|申请学位|指导教师|副指导教师|职称)$")
+        for role, pattern, exp, basis in rules:
+            hit = None
+            for idx, p in paras:
+                t = (p.text or "").strip()
+                if len(t) < 6 or info_re.match(t):
+                    continue
+                if re.match(pattern, t):
+                    hit = (idx, p)
+                    break
+            if hit is None:
+                continue
+            idx, p = hit
+            fonts, ascii_fonts, sizes, bold = set(), set(), set(), None
+            for r in p.runs:
+                if not r.text.strip():
+                    continue
+                f = self.ctx.run_font(r, p)
+                if f.get("east"):
+                    fonts.add(f["east"])
+                if f.get("ascii"):
+                    ascii_fonts.add(f["ascii"])
+                if f.get("size"):
+                    sizes.add(f["size"])
+                if bold is None:
+                    bold = f.get("bold")
+            judged = ascii_fonts if exp.get("ascii") else fonts
+            want = exp.get("ascii") or exp.get("east")
+            bad = sorted(x for x in judged if x and x != want)
+            bad_size = sorted(s for s in sizes if abs(s - exp["size"]) > 0.3)
+            problems = []
+            if bad:
+                problems.append(f"字体为 {','.join(bad)}（应为 {want}）")
+            if bad_size:
+                problems.append(f"字号为 {','.join(f'{s:g}' for s in bad_size)}pt（应为 {exp['size']:g}pt）")
+            if exp["bold"] and bold is False:
+                problems.append("未加粗")
+            if not exp["bold"] and bold is True:
+                problems.append("不应加粗")
+            if problems:
+                self.add("ST-26", WARNING, f"封面·{role}",
+                         "；".join(problems), basis,
+                         f"按模板设置：{basis}", p)
+        # 个人信息行：仿宋 小三
+        for idx, p in paras:
+            t = (p.text or "").strip()
+            if not (info_re.match(t) or re.fullmatch(r"[\u4e00-\u9fff]{2,4}", t)):
+                continue
+            fonts, sizes = set(), set()
+            for r in p.runs:
+                if not r.text.strip():
+                    continue
+                f = self.ctx.run_font(r, p)
+                if f.get("east"):
+                    fonts.add(f["east"])
+                if f.get("size"):
+                    sizes.add(f["size"])
+            bad = sorted(f for f in fonts if f not in ("仿宋", "仿宋_GB2312", "仿宋-简"))
+            bad_size = sorted(s for s in sizes if abs(s - 15.0) > 0.3)
+            if bad or bad_size:
+                self.add("ST-26", WARNING, "封面·个人信息",
+                         "；".join([x for x in [
+                             f"字体为 {','.join(bad)}（应为仿宋）" if bad else "",
+                             f"字号为 {','.join(f'{s:g}' for s in bad_size)}pt（应为小三 15pt）" if bad_size else "",
+                         ] if x]),
+                         "封面个人信息（姓名/学号/学院/班级/专业/学位/教师/职称）：仿宋、小三",
+                         "按模板设置仿宋小三", p)
+                break
 
     def check_declaration(self):
         found_title = found_body = False
@@ -1632,11 +1853,13 @@ class Checker:
         self.check_body()
         self.check_figures()
         self.check_tables()
+        self.check_table_pagination()
         self.check_numbering_consistency()
         self.check_formulas()
         self.check_references()
         self.check_part_order()
         self.check_part_headings()
+        self.check_toc_format()
         self.check_front_matter()
         self.check_placeholders()
         self.check_code()
