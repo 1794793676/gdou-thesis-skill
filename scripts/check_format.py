@@ -52,7 +52,31 @@ EXPECT = {
     "body": {"east": "宋体", "ascii": "Times New Roman", "size": 12.0, "line_pt": 20.0},
 }
 
-RE_CAPTION = re.compile(r"^\s*(图|表|式|算法)\s*([A-Z]?\d+)([\.\-．])(\d+)(\s*)(.*)$")
+RE_CAPTION = re.compile(r"^\s*(图|表|式|算法)\s*([A-Z]?\.?\d+)(?:([\.\-．])(\d+))?(\s*)(.*)$")
+
+
+def parse_caption(text):
+    """解析“图 3.1/图3-1/图A.1/图A1 + 标题”。返回 dict 或 None。
+
+    num 统一成点号写法：3.1 / A.1 / A1（附录不带点时保留原样，供 FG-22 判）。
+    """
+    m = RE_CAPTION.match(text or "")
+    if not m:
+        return None
+    noun, chap, sep, digit = m.group(1), m.group(2), m.group(3), m.group(4)
+    num = chap if not digit else f"{chap}.{digit}"
+    return {
+        "noun": noun,
+        "chap": chap,
+        "sep": sep or "",
+        "digit": digit,
+        "num": num,
+        "space": m.group(5) or "",
+        "title": (m.group(6) or "").strip(),
+        "two_part": digit is not None,
+        "all": m,
+    }
+
 RE_REF_ENTRY = re.compile(r"^\s*[\[［](\d+)[\]］]")
 RE_TOC_LINE = re.compile(r"^.{2,}(\t|\.{3,}|…{2,})\s*[IVXLC\d]+\s*$")
 RE_CITATION = re.compile(r"[\[［](\d+(?:\s*[-,，、]\s*\d+)*)[\]］]")
@@ -483,10 +507,10 @@ def classify_paragraphs(ctx):
             ref_mode = True
             kinds[i] = ("ref_entry", para)
             continue
-        m = RE_CAPTION.match(text)
-        if m and len(text) <= 60 and not text.endswith("。"):
-            kinds[i] = ("fig_caption" if m.group(1) == "图" else
-                        "tab_caption" if m.group(1) == "表" else "caption_other", para)
+        cap = parse_caption(text)
+        if cap and len(text) <= 60 and not text.endswith("。"):
+            kinds[i] = ("fig_caption" if cap["noun"] == "图" else
+                        "tab_caption" if cap["noun"] == "表" else "caption_other", para)
             continue
         ratio = sum(1 for c in text if ord(c) < 128) / max(len(text), 1)
         if re.match(r"^(Key\s*words|Keywords|ABSTRACT|Abstract)\b", text):
@@ -506,8 +530,7 @@ def classify_paragraphs(ctx):
 
 
 class Checker:
-    def __init__(self, path, numbering="dot", strict=False, year=None, min_words=None,
-                 school_rules=False):
+    def __init__(self, path, numbering="dot", strict=False, year=None, min_words=None):
         self.path = Path(path)
         self.doc = Document(str(self.path))
         self.ctx = DocContext(self.doc)
@@ -518,8 +541,6 @@ class Checker:
         self.strict = strict
         self.year = str(year or EXPECT["year"])
         self.min_words = int(min_words or EXPECT["words_main"])
-        # 校教务〔2026〕36号 相关检查默认关闭，等用户确认标准后再打开（--school-2026）
-        self.school_rules = bool(school_rules)
         self._seen = set()
         # 封面（第1节）与原创性声明区间：不做正文字体/行距检查
         self.cover_sec = 0
@@ -983,11 +1004,13 @@ class Checker:
             if roles.get(self.ctx.section_of.get(i, 0)) == "toc":
                 continue  # 目录/图目录里的“…… 5”行不是图题
             text = (cap.text or "").strip()
-            m = RE_CAPTION.match(text)
-            num = f"{m.group(2)}.{m.group(4)}"
-            figs[num] = (i, cap, m.group(3))
+            info = parse_caption(text)
+            if not info:
+                continue
+            num = info["num"]
+            figs[num] = (i, cap, info["sep"])
             label = self.para_label(i)
-            if sep_ok and m.group(3) != sep_ok:
+            if sep_ok and info["two_part"] and info["sep"] != sep_ok:
                 other = "连字符“-”" if sep_ok == "." else "点号“.”"
                 self.add("FG-02", WARNING, label, f"图题编号使用了{other}",
                          "设计类模板采用“图 章号.序号”，如“图 2.1”",
@@ -1009,10 +1032,10 @@ class Checker:
             if self.ctx.para_effective_align(cap) != WD_ALIGN_PARAGRAPH.CENTER:
                 self.add("FG-04", WARNING, label, "图题未居中",
                          "图题整体居中置于图的下方", "对齐方式设为居中", cap)
-            if not (m.group(6) or "").strip():
+            if not info["title"]:
                 self.add("FG-05", ERROR, label, "图题只有编号没有标题",
                          "每幅图均应有标题（图 x.y 空格 名称）", "补全图题文字", cap)
-            elif not m.group(5):
+            elif not info["space"]:
                 self.add("FG-05", SUGGEST, label, "图序号与图题之间没有空一格",
                          "标注版：序号与标题之间空一格（如“图 2.1 STM32最小系统电路图”）",
                          "编号后加一个半角空格", cap)
@@ -1043,11 +1066,11 @@ class Checker:
         captions = set()
         for kind in ("fig_caption", "tab_caption"):
             for i, k, para in self.iter_kind(kind):
-                m = RE_CAPTION.match((para.text or "").strip())
-                if m:
-                    captions.add(m.group(1) + f"{m.group(2)}.{m.group(4)}")
+                info = parse_caption((para.text or "").strip())
+                if info:
+                    captions.add(info["noun"] + info["num"])
         for i, kind, para in self.iter_kind("body"):
-            for m in re.finditer(r"([图表])\s*([A-Z]?\d+[\.\-]\d+)", para.text or ""):
+            for m in re.finditer(r"([图表])\s*([A-Z]?\.?\d+(?:[\.\-]\d+)?)", para.text or ""):
                 noun, num = m.group(1), m.group(2).replace("-", ".")
                 if noun + num not in captions:
                     self.add("FG-13", WARNING, self.para_label(i),
@@ -1107,8 +1130,8 @@ class Checker:
                     text = (self.ctx.blocks[j].text or "").strip()
                     if not text:
                         continue
-                    m = RE_CAPTION.match(text)
-                    if m and m.group(1) == "表":
+                    info = parse_caption(text)
+                    if info and info["noun"] == "表":
                         cap_idx = j
                     break
             anchor = None
@@ -1124,10 +1147,10 @@ class Checker:
                          "在表格上方加表题段落", anchor)
             else:
                 cap = self.ctx.blocks[cap_idx]
-                m = RE_CAPTION.match((cap.text or "").strip())
-                num = f"{m.group(2)}.{m.group(4)}"
-                tabs[num] = (cap_idx, cap, m.group(3))
-                if sep_ok and m.group(3) != sep_ok:
+                info = parse_caption((cap.text or "").strip())
+                num = info["num"]
+                tabs[num] = (cap_idx, cap, info["sep"])
+                if sep_ok and info["two_part"] and info["sep"] != sep_ok:
                     other = "连字符“-”" if sep_ok == "." else "点号“.”"
                     self.add("FG-08", WARNING, self.para_label(cap_idx), f"表题编号使用了{other}",
                              "设计类模板采用“表 章号.序号”，如“表 3.1”", f"改为“表 {num}”", cap)
@@ -1670,26 +1693,9 @@ class Checker:
                     pass
         if not paras:
             return
-        rules = [
-            ("中文题目", r"[\u4e00-\u9fff]{6,}", {"east": "黑体", "size": 22.0, "bold": True},
-             "中文题目：黑体、加粗、二号（22pt）"),
-            ("英文题目", r"^[A-Za-z][A-Za-z\s,:;\-]{12,}$",
-             {"ascii": "Times New Roman", "size": 16.0, "bold": False},
-             "英文题目：Times New Roman、三号（16pt）、不加粗"),
-        ]
-        info_re = re.compile(r"^(学生姓名|学号|所在学院|班级|所在专业|申请学位|指导教师|副指导教师|职称)$")
-        for role, pattern, exp, basis in rules:
-            hit = None
-            for idx, p in paras:
-                t = (p.text or "").strip()
-                if len(t) < 6 or info_re.match(t):
-                    continue
-                if re.match(pattern, t):
-                    hit = (idx, p)
-                    break
-            if hit is None:
-                continue
-            idx, p = hit
+        def judge(role, p, exp, basis):
+            if p is None:
+                return
             fonts, ascii_fonts, sizes, bold = set(), set(), set(), None
             for r in p.runs:
                 if not r.text.strip():
@@ -1720,13 +1726,46 @@ class Checker:
                 self.add("ST-26", WARNING, f"封面·{role}",
                          "；".join(problems), basis,
                          f"按模板设置：{basis}", p)
-            if role == "中文题目" and self.school_rules:
+            if role == "中文题目":
                 n = len(re.sub(r"\s+", "", p.text or ""))
                 if n > 30:
                     self.add("ST-28", WARNING, f"封面·中文题目（{n} 字）",
                              f"论文题目 {n} 个字，超过 30 字",
                              "校教务〔2026〕36号：标题字数一般不宜超过 30 个字，必要时用主标题+副标题",
                              "压缩题目，或拆成主标题与副标题", p)
+
+        info_re = re.compile(r"^(学生姓名|学号|所在学院|班级|所在专业|申请学位|指导教师|副指导教师|职称)$")
+
+        # 官方封面是固定版式：第 1 张表=中文题目、第 2 张表=英文题目、第 3 张表=信息栏。
+        tables = [self.ctx.blocks[i] for i in sorted(cover_blocks)
+                  if not hasattr(self.ctx.blocks[i], "text")]
+
+        def first_para(tbl):
+            try:
+                for row in tbl.rows:
+                    for cell in row.cells:
+                        for p in cell.paragraphs:
+                            if (p.text or "").strip():
+                                return p
+            except Exception:
+                pass
+            return None
+
+        title_cn = first_para(tables[0]) if len(tables) >= 1 else None
+        title_en = first_para(tables[1]) if len(tables) >= 2 else None
+        if title_cn is None or title_en is None:
+            # 兜底：非表格版封面，按文字特征猜
+            cand_cn = [(i, p) for i, p in paras
+                       if len(re.findall(r"[\u4e00-\u9fff]", p.text or "")) >= 8
+                       and not info_re.match((p.text or "").strip())]
+            cand_en = [(i, p) for i, p in paras
+                       if re.match(r"^[A-Za-z][A-Za-z\s,:;\-]{12,}$", (p.text or "").strip())]
+            title_cn = title_cn or (cand_cn[0][1] if cand_cn else None)
+            title_en = title_en or (cand_en[0][1] if cand_en else None)
+        judge("中文题目", title_cn, {"east": "黑体", "size": 22.0, "bold": True},
+              "中文题目：黑体、加粗、二号（22pt）")
+        judge("英文题目", title_en, {"ascii": "Times New Roman", "size": 16.0, "bold": False},
+              "英文题目：Times New Roman、三号（16pt）、不加粗")
         # 个人信息行：仿宋 小三
         for idx, p in paras:
             t = (p.text or "").strip()
@@ -1867,12 +1906,12 @@ class Checker:
         anchor = None
         for kind in ("fig_caption", "tab_caption"):
             for i, k, para in self.iter_kind(kind):
-                m = RE_CAPTION.match((para.text or "").strip())
-                if not m:
+                info = parse_caption((para.text or "").strip())
+                if not info or not info["two_part"]:
                     continue
-                if m.group(3) == ".":
+                if info["sep"] == ".":
                     dots += 1
-                elif m.group(3) == "-":
+                elif info["sep"] == "-":
                     hyph += 1
                     anchor = anchor or para
         self.stats["图表编号分隔符"] = f"点号 {dots} 处 / 连字符 {hyph} 处"
@@ -2008,37 +2047,7 @@ class Checker:
                      "校教务〔2026〕36号：年份必须写全数（1999 年不能写成 99 年）",
                      "改为四位年份", para)
 
-    def check_thanks_appendix_font(self):
-        """FT-22 致谢、附录正文：宋体五号、固定 20 磅。"""
-        for role, label in (("thanks", "致谢"), ("appendix", "附录")):
-            for i, block in self._section_blocks(role):
-                if not hasattr(block, "text"):
-                    continue
-                text = (block.text or "").strip()
-                if len(text) < 12:
-                    continue
-                if self.kinds[i][0].startswith("heading"):
-                    continue
-                sizes, fonts = set(), set()
-                for r in block.runs:
-                    if not r.text.strip():
-                        continue
-                    f = self.ctx.run_font(r, block)
-                    if f.get("size"):
-                        sizes.add(f["size"])
-                    if f.get("east") and RE_CJK.search(r.text):
-                        fonts.add(f["east"])
-                bad_size = sorted(s for s in sizes if abs(s - 10.5) > 0.3)
-                bad_font = sorted(f for f in fonts if f not in ("宋体", "宋体-简", "仿宋", "仿宋_GB2312"))
-                if bad_size or bad_font:
-                    self.add("FT-22", WARNING, self.para_label(i),
-                             "；".join([x for x in [
-                                 f"字号为 {','.join(f'{s:g}' for s in bad_size)}pt" if bad_size else "",
-                                 f"字体为 {','.join(bad_font)}" if bad_font else "",
-                             ] if x]) + "（应为宋体五号 10.5pt）",
-                             f"校教务〔2026〕36号：{label}正文采用宋体五号、行距固定值 20 磅",
-                             "改为宋体五号", block)
-                    break
+    # 致谢、附录正文字号：用户确认「两者都不管」，故不做检查
 
     def check_table_same_as_above(self):
         """FG-20 表内不得使用“同上/同左”。"""
@@ -2061,7 +2070,7 @@ class Checker:
                 continue
 
     def check_appendix_caption_number(self):
-        """FG-22 附录内图表编号应带附录字母（图A1 或 图A.1）。"""
+        """FG-22 附录内图表编号：用附录字母 + 点号（图A.1 / 表B.1，按带标注版模板）。"""
         secs = [s for s, r in self.section_roles().items() if r == "appendix"]
         if not secs:
             return
@@ -2069,14 +2078,15 @@ class Checker:
             for i, k, para in self.iter_kind(kind):
                 if self.ctx.section_of.get(i, 0) not in secs:
                     continue
-                m = RE_CAPTION.match((para.text or "").strip())
-                if not m:
+                info = parse_caption((para.text or "").strip())
+                if not info:
                     continue
-                if m.group(2).isdigit():
+                noun, num = info["noun"], info["num"]
+                if info["chap"].isdigit() or not re.match(r"^[A-Z]\.\d+$", num):
                     self.add("FG-22", WARNING, self.para_label(i),
-                             f"附录内的{ m.group(1) }编号用了正文式“{m.group(1)}{m.group(2)}.{m.group(4)}”",
-                             "校教务〔2026〕36号：附录内图表按附录字母编号（图A1、表A1、公式(A1)）",
-                             f"改为“{m.group(1)}A1”这类带附录字母的编号", para)
+                             f"附录内的{noun}编号是“{noun}{num}”",
+                             "带标注版模板：附录内图表按“附录字母.序号”编号（图A.1、表B.1、图C.2）",
+                             f"改为“{noun}A.1”这类带附录字母与点号的编号", para)
 
     def run(self):
         self.check_page()
@@ -2098,15 +2108,14 @@ class Checker:
         self.check_placeholders()
         self.check_code()
         self.check_word_count()
-        if self.school_rules:  # 校教务〔2026〕36号 相关检查：默认关闭
-            self.check_heading_style_rules()
-            self.check_abstract_length()
-            self.check_body_words(self.min_words)
-            self.check_circled_numbering()
-            self.check_short_year()
-            self.check_thanks_appendix_font()
-            self.check_table_same_as_above()
-            self.check_appendix_caption_number()
+        # 均已按用户 2026-11-30 的逐条确认纳入标准（致谢/附录正文字号按“不管”处理，不检查）
+        self.check_heading_style_rules()
+        self.check_abstract_length()
+        self.check_body_words(self.min_words)
+        self.check_circled_numbering()
+        self.check_short_year()
+        self.check_table_same_as_above()
+        self.check_appendix_caption_number()
         self.check_elements()
         self.findings.sort(key=lambda f: LEVEL_ORDER.get(f.level, 9))
         return self.findings
@@ -2217,9 +2226,6 @@ def main(argv=None):
     ap.add_argument("--min-words", type=int, default=EXPECT["words_main"],
                     help=f"正文主体最少字数，默认 {EXPECT['words_main']}（工学·计算机类）；"
                          "其他门类可用 8000 或 7000")
-    ap.add_argument("--school-2026", action="store_true",
-                    help="启用「校教务〔2026〕36号」相关检查（摘要/正文字数、致谢附录五号、附录编号、"
-                         "表内同上、标题带引文、分述序号标点、年份简写等）。默认关闭，待标准确认")
     ap.add_argument("--strict", action="store_true", help="把“建议”升级为 WARNING")
     ap.add_argument("--max-per-code", type=int, default=4, help="同一检查项最多批注几条")
     args = ap.parse_args(argv)
@@ -2229,8 +2235,7 @@ def main(argv=None):
         return 2
 
     checker = Checker(args.input, numbering=args.numbering, strict=args.strict,
-                      year=args.year, min_words=args.min_words,
-                      school_rules=args.school_2026)
+                      year=args.year, min_words=args.min_words)
     findings = checker.run()
     err = sum(1 for f in findings if f.level == ERROR)
     warn = sum(1 for f in findings if f.level == WARNING)
