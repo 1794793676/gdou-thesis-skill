@@ -273,16 +273,14 @@ class DocContext:
         return blocks
 
     def _map_sections(self):
-        """段落 index → 所属节号。节由 sectPr 结束，sectPr 也可能藏在表格单元格里。"""
+        """块 index → 所属节号（块 = 段落或表格，与 _iter_blocks 顺序一致）。"""
         mapping, idx, sec = {}, 0, 0
         for child in self.doc.element.body.iterchildren():
-            if child.tag == qn("w:p"):
+            if child.tag in (qn("w:p"), qn("w:tbl")):
                 mapping[idx] = sec
                 idx += 1
                 if self._ends_section(child):
                     sec += 1
-            elif child.tag == qn("w:tbl") and self._ends_section(child):
-                sec += 1
         return mapping
 
     @staticmethod
@@ -499,6 +497,14 @@ class Checker:
                 break
         if start is not None and self.decl_range[1] < 0:
             self.decl_range = (start, min(start + 40, idxs[-1] if idxs else start))
+        # 每节第一个标题块：它之前的内容（如正文首页重复的论文题目）不按正文检查
+        self.first_heading = {}
+        for i in idxs:
+            if not self.kinds[i][0].startswith("heading"):
+                continue
+            sec = self.ctx.section_of.get(i, 0)
+            if sec not in self.first_heading:
+                self.first_heading[sec] = i
 
     def add(self, code, level, where, problem, basis="", advice="", anchor=None):
         key = (code, where, problem)
@@ -581,17 +587,18 @@ class Checker:
                     except Exception:
                         pass
             blob = re.sub(r"\s+", "", " ".join(texts))
-            if "原创性声明" in blob or "郑重声明" in blob:
+            toc_like = sum(1 for t in texts if RE_TOC_LINE.match(t.strip()))
+            if toc_like >= 3:  # 目录条目（行尾带页码），必须先判，否则“设计总说明”等条名会误判成正文节
+                roles[sec] = "toc"
+            elif "原创性声明" in blob or "郑重声明" in blob:
                 roles[sec] = "decl"
             elif "设计总说明" in blob:
                 roles[sec] = "front_cn"
             elif "introduction" in blob.lower():
                 roles[sec] = "front_en"
-            elif re.search(r"(目录)?[^。]{0,20}(\t|\.{3})[IVXLC\d]+\b", " ".join(texts)):
-                roles[sec] = "toc"
             elif "参考文献" in blob:
                 roles[sec] = "refs"
-            elif "致谢" in blob:
+            elif "致谢" in blob or "鸣谢" in blob:
                 roles[sec] = "thanks"
             elif "附录" in blob:
                 roles[sec] = "appendix"
@@ -731,7 +738,7 @@ class Checker:
             return ""
 
     def check_headers(self):
-        keys = ("广东海洋大学", "设计总说明", "introduction", "目录", "参考文献", "致谢", "附录")
+        keys = ("广东海洋大学", "设计总说明", "introduction", "目录", "参考文献", "致谢", "鸣谢", "附录")
         year = self.year
         empty, xxxx, weird = [], [], []
         for n, s in enumerate(self.doc.sections, 1):
@@ -859,6 +866,9 @@ class Checker:
             sec = self.ctx.section_of.get(i, 0)
             if sec == self.cover_sec or self.decl_range[0] <= i <= self.decl_range[1]:
                 continue  # 封面 / 原创性声明：版式另有规定（声明为1.5倍行距）
+            fh = self.first_heading.get(sec)
+            if fh is not None and i < fh and len(text) < 40:
+                continue  # 正文首页重复的论文题目行（黑体标题，不算正文）
             checked += 1
             in_decl = False
             label = self.para_label(i)
@@ -990,7 +1000,10 @@ class Checker:
                     break
 
     def _neighbor_drawing(self, idx, step):
-        """向上下寻找最近的非空块，判断其中是否含图片。返回 True/False/None（找不到块）。"""
+        """向上下寻找最近的有内容的块，判断其中是否含图片。返回 True/False/None（找不到块）。
+
+        空段落里也可能只放了一张图，所以先判图片、再判是否为空段落。
+        """
         keys = sorted(self.kinds)
         pos = keys.index(idx) if idx in keys else None
         if pos is None:
@@ -998,13 +1011,15 @@ class Checker:
         j = pos + step
         while 0 <= j < len(keys):
             block = self.ctx.blocks[keys[j]]
-            if hasattr(block, "text"):
-                if not (block.text or "").strip():
-                    j += step
-                    continue
-                el = block._element
-                return bool(el.findall(".//" + qn("w:drawing")) or el.findall(".//" + qn("w:pict")))
-            return True  # 邻块是表格，无法判定
+            if not hasattr(block, "text"):
+                return True  # 邻块是表格，无法判定
+            el = block._element
+            has_pic = bool(el.findall(".//" + qn("w:drawing")) or el.findall(".//" + qn("w:pict")))
+            if has_pic:
+                return True
+            if (block.text or "").strip():
+                return False
+            j += step
         return None
 
     def _check_sequence(self, items, noun, code):
@@ -1141,15 +1156,54 @@ class Checker:
         self.stats["公式数量"] = count
 
     # ---------------- RF：参考文献 ----------------
+    def _reference_blocks(self):
+        """“参考文献”标题下的所有非空段落（不看是否有 [n] 编号）。"""
+        start = None
+        for i, (kind, obj) in self.kinds.items():
+            if not hasattr(obj, "text"):
+                continue
+            if re.sub(r"\s+", "", obj.text or "") == "参考文献":
+                start = i
+                break
+        if start is None:
+            return []
+        out = []
+        keys = sorted(self.kinds)
+        for i in keys[keys.index(start) + 1 :]:
+            block = self.ctx.blocks[i]
+            if not hasattr(block, "text"):
+                out.append((i, block))
+                continue
+            text = (block.text or "").strip()
+            if self.kinds[i][0].startswith("heading") and text:
+                break  # 到了下一部分（致谢/附录…）
+            if re.sub(r"\s+", "", text) in ("致谢", "鸣谢", "附录"):
+                break
+            if text:
+                out.append((i, block))
+        return out
+
     def check_references(self):
-        entries = [(i, p) for i, k, p in self.iter_kind("ref_entry")]
+        numbered = [(i, p) for i, k, p in self.iter_kind("ref_entry")]
+        if numbered:
+            entries = numbered
+        else:
+            # 没有 [n] 编号时，仍按“参考文献”标题下的段落统计，并提示补编号
+            cand = [(i, p) for i, p in self._reference_blocks()
+                    if len((p.text or "").strip()) >= 14]
+            entries = cand
+            if cand:
+                self.add("RF-01", ERROR, "参考文献",
+                         f"“参考文献”下有 {len(cand)} 条文献，但没有顺序编码 [1][2][3]…",
+                         "GB/T 7714-2015 顺序编码制：文献按正文引用顺序编号，正文用上标 [n] 标注",
+                         "每条前加 [n]（与正文引用序号一致），并改为悬挂缩进", cand[0][1])
+            else:
+                self.add("RF-01", ERROR, "全文", "未检测到参考文献条目（形如“[1] 作者. 题名[J]. …”）",
+                         "GB/T 7714-2015 顺序编码制，正文以上标 [n] 标注引用",
+                         "在“参考文献”标题下按引用顺序列出，≥10 篇、外文≥2 篇")
+                return
         total = len(entries)
         self.stats["参考文献数量"] = total
-        if total == 0:
-            self.add("RF-01", ERROR, "全文", "未检测到参考文献条目（形如“[1] 作者. 题名[J]. …”）",
-                     "GB/T 7714-2015 顺序编码制，正文以上标 [n] 标注引用",
-                     "在“参考文献”标题下按引用顺序列出，≥10 篇、外文≥2 篇")
-            return
         foreign = 0
         for i, para in entries:
             text = (para.text or "").strip()
@@ -1188,6 +1242,8 @@ class Checker:
             m = RE_REF_ENTRY.match((para.text or "").strip())
             if m:
                 nums.add(int(m.group(1)))
+        if not numbered:
+            return  # 没有编号时 RF-01 已说明，不再重复报“引用对不上”
         missing = sorted(n for n in cited if n not in nums)
         if missing:
             self.add("RF-06", ERROR, "正文引用",
@@ -1198,6 +1254,74 @@ class Checker:
             self.add("RF-07", WARNING, "参考文献列表",
                      f"{len(uncited)} 篇文献未被正文引用（如 [{'],['.join(map(str, uncited[:6]))}]）",
                      "顺序编码制要求每条文献都在正文中被引用", "在正文补引用或删除该文献", entries[0][1])
+
+    # ---------------- ST：各部分先后顺序 ----------------
+    def check_part_order(self):
+        """封面 → 原创性声明 → 设计总说明 → INTRODUCTION → 目录 → 正文 → 参考文献 → 致谢 → 附录。"""
+        labels = [("原创性声明", "原创性声明"), ("设计总说明", "设计总说明"),
+                  ("introduction", "英文设计总说明"), ("目录", "目录"),
+                  ("参考文献", "参考文献"), ("致谢", "致谢"), ("鸣谢", "致谢"),
+                  ("附录", "附录")]
+        pos = OrderedDict()
+        for i in sorted(self.kinds):
+            kind, obj = self.kinds[i]
+            if not hasattr(obj, "text"):
+                continue
+            flat = re.sub(r"\s+", "", obj.text or "").lower()
+            for key, label in labels:
+                if flat == key.lower() and label not in pos:
+                    pos[label] = (i, obj)
+        # 目录必须在两个摘要之后
+        if "目录" in pos and "设计总说明" in pos and pos["目录"][0] < pos["设计总说明"][0]:
+            self.add("ST-24", ERROR, "前置部分顺序",
+                     "“目录”排在了“设计总说明”之前",
+                     "顺序应为：封面 → 原创性声明 → 设计总说明 → INTRODUCTION → 目录 → 正文",
+                     "把目录整节（含分节符）移到 INTRODUCTION 之后、正文之前", pos["目录"][1])
+        if "目录" in pos and "英文设计总说明" in pos and pos["目录"][0] < pos["英文设计总说明"][0]:
+            self.add("ST-24", ERROR, "前置部分顺序",
+                     "“目录”排在了英文设计总说明（INTRODUCTION）之前",
+                     "顺序应为：封面 → 原创性声明 → 设计总说明 → INTRODUCTION → 目录 → 正文",
+                     "把目录整节移到 INTRODUCTION 之后", pos["目录"][1])
+        # 文后顺序：参考文献 → 致谢 → 附录
+        tail = [(k, v) for k, v in pos.items() if k in ("参考文献", "致谢", "附录")]
+        tail.sort(key=lambda kv: kv[1][0])
+        names = [k for k, _ in tail]
+        if names and names != sorted(names, key=lambda n: ["参考文献", "致谢", "附录"].index(n)):
+            self.add("ST-25", SUGGEST, "文后部分顺序",
+                     "文后顺序为：" + " → ".join(names),
+                     "模板顺序：参考文献 → 致 谢 → 附 录",
+                     "按模板调整三部分先后；若学院另有规定可忽略", tail[0][1][1])
+
+    # ---------------- ST：部分标题样式与用词 ----------------
+    def check_part_headings(self):
+        wanted = OrderedDict([
+            ("设计总说明", "设计总说明"), ("introduction", "英文设计总说明"),
+            ("目录", "目录"), ("参考文献", "参考文献"),
+            ("致谢", "致谢"), ("鸣谢", "致谢（模板用“致谢”，不是“鸣谢”）"),
+            ("附录", "附录"), ("原创性声明", "原创性声明"),
+        ])
+        found = {}
+        for i, (kind, obj) in self.kinds.items():
+            if not hasattr(obj, "text"):
+                continue
+            flat = re.sub(r"\s+", "", obj.text or "").lower()
+            for key, label in wanted.items():
+                if flat == key.lower() and key not in found:
+                    found[key] = (i, kind, obj)
+        for key, (i, kind, obj) in found.items():
+            label = wanted[key]
+            if key == "目录":
+                continue  # 目录标题本身不套“标题1”，否则会出现在目录里
+            if not kind.startswith("heading"):
+                self.add("ST-22", WARNING, self.para_label(i),
+                         f"“{label}”没有套用“标题 1”样式，目录里不会出现，页眉也难自动对应",
+                         "各部分的标题统一用“标题 1”样式，正文标题用“标题 2/3”",
+                         "选中该行→应用“标题 1”，再更新目录域", obj)
+            if key == "鸣谢":
+                self.add("ST-23", SUGGEST, self.para_label(i),
+                         "模板用“致 谢”，本文写成“鸣  谢”",
+                         "格式模板与页眉均为“致 谢”",
+                         "改成“致  谢”，并把页眉、目录一并更新", obj)
 
     # ---------------- ST：前置部分 / 目录 / 占位 / 代码 / 字数 ----------------
     def check_front_matter(self):
@@ -1511,6 +1635,8 @@ class Checker:
         self.check_numbering_consistency()
         self.check_formulas()
         self.check_references()
+        self.check_part_order()
+        self.check_part_headings()
         self.check_front_matter()
         self.check_placeholders()
         self.check_code()

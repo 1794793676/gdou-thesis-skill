@@ -1,4 +1,4 @@
-# 临时/中间产物
+﻿# 临时/中间产物
 *.log
 _qa/
 ~$*.docx
@@ -16,4 +16,7 @@ desktop.ini
 .DS_Store
 
 # 需要时再纳入版本管理的生成物（默认保留 examples/out 作为演示样例）
-# examples/out/*.json
+# examples//out/*.json
+
+# 检查输出目录（含学生论文与批注版，勿提交）
+/out/
