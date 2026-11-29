@@ -1240,6 +1240,185 @@ class Checker:
                      "跨页的表格在续页首行标注“续表 x.y”，并重复表头",
                      "确认这些表是否跨页；跨页则在续页补“续表 x.y”（判定基于行数，需人工核对）")
 
+    # ---------------- 校教务〔2026〕36号：G1（硬性）/G2（建议级）补充检查 ----------------
+    def check_school_gaps(self):
+        roles = self.section_roles()
+
+        # G1-2 标题序号顶格（FT-18）
+        for i, kind, para in self.iter_kind("heading1", "heading2", "heading3"):
+            kind_ind, val = self.ctx.para_first_indent(para)
+            ind_left = para.paragraph_format.left_indent
+            if (kind_ind == "chars" and val > 0.1) or (kind_ind == "pt" and val > 0.5) or (ind_left and ind_left > 0):
+                self.add("FT-18", WARNING, self.para_label(i),
+                         "标题有缩进，未顶格",
+                         "校教务〔2026〕36号：标题序号均顶格书写（左缩进、首行缩进都应为 0）",
+                         "段落→缩进：左 0、特殊格式无", para)
+                break
+
+        # G1-3 目录独立成页（ST-35）
+        toc_lines = [i for i, (k, o) in self.kinds.items() if k == "toc"]
+        if toc_lines and not any(r == "toc" for r in roles.values()):
+            self.add("ST-35", WARNING, "目录",
+                     "目录与前后内容在同一节/同一页，没有独立成页",
+                     "校教务〔2026〕36号：目录应独立成页",
+                     "在目录前后插入分节符（下一页），页眉设为“目 录”",
+                     self.ctx.blocks[toc_lines[0]])
+
+        # 摘要区间（设计总说明 / 摘要 标题 → 关键词）
+        heads = [(i, o) for i, k, o in self.iter_kind("heading1", "heading2")]
+        abs_range = None
+        for idx, (i, head) in enumerate(heads):
+            if re.sub(r"\s+", "", head.text or "") in ("设计总说明", "摘要"):
+                end = heads[idx + 1][0] if idx + 1 < len(heads) else len(self.ctx.blocks)
+                abs_range = (i, end, head)
+                break
+
+        if abs_range:
+            i0, i1, head = abs_range
+            body = []
+            for j in range(i0 + 1, i1):
+                b = self.ctx.blocks[j]
+                if hasattr(b, "text"):
+                    t = (b.text or "").strip()
+                    if t.startswith("关键词") or t.lower().startswith("key"):
+                        break
+                    body.append(t)
+            joined = " ".join(body)
+            # G1-5 摘要中不宜使用图、表（ST-36）
+            if re.search(r"[图表]\s*[A-Z]?\.?\d", joined) or "如图" in joined or "见表" in joined:
+                self.add("ST-36", WARNING, "设计总说明（摘要）",
+                         "摘要里引用了图或表",
+                         "校教务〔2026〕36号：摘要中不宜使用图、表、非公知符号",
+                         "把图表说明改写成文字表述", head)
+            # G2-1 第三人称（ST-38，建议级）
+            m = re.search(r"本人|我们|作者认为|笔者认为", joined)
+            if m:
+                self.add("ST-38", SUGGEST, "设计总说明（摘要）",
+                         f"摘要出现第一人称“{m.group(0)}”",
+                         "校教务〔2026〕36号：摘要应采用第三人称（“本文研究了……”“结果表明……”）",
+                         "改为第三人称表述", head)
+            # G2-3 汉字年份（ST-40，建议级）
+            m = re.search(r"[一二三四五六七八九〇零]{4}\s*年", joined)
+            if m:
+                self.add("ST-40", SUGGEST, "设计总说明（摘要）",
+                         f"出现汉字年份“{m.group(0)}”",
+                         "校教务〔2026〕36号：公元纪年用阿拉伯数字",
+                         "改为阿拉伯数字年份", head)
+
+        # G1-6 结论不含图表（ST-37）
+        for idx, (i, head) in enumerate(heads):
+            flat = re.sub(r"\s+", "", head.text or "")
+            if flat in ("结论", "结语") or flat.endswith("总结") or flat.endswith("总结和展望"):
+                end = heads[idx + 1][0] if idx + 1 < len(heads) else len(self.ctx.blocks)
+                found = None
+                for j in range(i + 1, end):
+                    b = self.ctx.blocks[j]
+                    if not hasattr(b, "text"):
+                        found = b
+                        break
+                    t = (b.text or "").strip()
+                    if parse_caption(t) or re.search(r"[图表]\s*[A-Z]?\.?\d", t):
+                        found = b
+                        break
+                if found is not None:
+                    self.add("ST-37", WARNING, "结论章",
+                             "结论章里出现图表",
+                             "校教务〔2026〕36号：结论可以分条列出，但不含图表",
+                             "把图表移到前面的章节", found)
+                break
+
+        # G1-7 表格须在正文首次提及之后（FG-23）
+        tab_caps = [(i, parse_caption((o.text or "").strip())) for i, k, o in self.iter_kind("tab_caption")]
+        for i, info in tab_caps:
+            if not info:
+                continue
+            num_re = re.escape(info["num"]).replace(r"\.", r"[.．\-]")
+            ref = re.compile(rf"表\s*{num_re}\s*[^\d]")
+            first_mention = None
+            for j, kind, para in self.iter_kind("body"):
+                if ref.search(para.text or ""):
+                    first_mention = j
+                    break
+            if first_mention is None:
+                self.add("FG-23", SUGGEST, self.para_label(i),
+                         f"正文没有提到“表 {info['num']}”",
+                         "校教务〔2026〕36号：表格应紧接在正文首次提及之后，正文也应先提到该表",
+                         "在正文补一句“如表 x.y 所示”", self.ctx.blocks[i])
+            elif first_mention > i:
+                self.add("FG-23", WARNING, self.para_label(i),
+                         f"“表 {info['num']}”出现在正文首次提及之前",
+                         "校教务〔2026〕36号：表格应紧接正文首次提及之后",
+                         "把表移到首次提及之后，或调整正文提及位置", self.ctx.blocks[i])
+
+        # G1-8 附录内章节编号 A.1（FG-24）
+        app_secs = [s for s, r in roles.items() if r == "appendix"]
+        if app_secs:
+            for i, kind, para in self.iter_kind("heading2", "heading3"):
+                if self.ctx.section_of.get(i, 0) not in app_secs:
+                    continue
+                t = (para.text or "").strip()
+                m = re.match(r"^(\d+(?:\.\d+)*)\s", t)
+                if m:
+                    self.add("FG-24", WARNING, self.para_label(i),
+                             f"附录内章节用正文式编号“{m.group(1)}”",
+                             "校教务〔2026〕36号：附录内章节按“A.1、A.1.1”编号",
+                             "改为 A.1 / A.1.1 形式", para)
+                    break
+
+        # G1-4 参考文献作者 >3 人须用“等/et al.”（RF-08）
+        for i, kind, para in self.iter_kind("ref_entry"):
+            text = re.sub(r"^\s*[\[［]\d+[\]］]\s*", "", (para.text or "").strip())
+            author_part = re.split(r"[\.．]|\[[JMCNDSPR]\]", text)[0]
+            n = len([x for x in re.split(r"[，,]", author_part) if x.strip()])
+            if n > 3 and "等" not in author_part and "et al" not in author_part.lower():
+                self.add("RF-08", WARNING, self.para_label(i),
+                         f"作者列了 {n} 位，超过 3 位",
+                         "GB/T 7714-2015（36号引用）：3 人以内全录，超过 3 人只录前 3 位，后加“，等”或“, et al.”",
+                         "改为“前三位, 等.”", para)
+                break
+
+        # G1-1 引文标注须上标（RF-09）
+        for i, kind, para in self.iter_kind("body"):
+            for r in para.runs:
+                txt = r.text or ""
+                if not re.search(r"[\[［]\d+[\]］]", txt):
+                    continue
+                if not r.font.superscript:
+                    self.add("RF-09", WARNING, self.para_label(i),
+                             "引文标注 [n] 没有用上标",
+                             "校教务〔2026〕36号：序号用半角方括号、以上标形式置于引文结束处右上角",
+                             "选中该标注→字体→勾选“上标”", para)
+                    break
+            else:
+                continue
+            break
+
+        # G2-2 缩略语首现未注明（ST-39，建议级）
+        seen = {}
+        cnt = 0
+        skip_words = {"HTTP", "HTML", "JSON", "API", "URL", "SQL", "NULL", "END", "BEGIN",
+                      "RETURN", "FOR", "IF", "AND", "OR", "NOT", "SELECT", "INSERT", "UPDATE",
+                      "TODO", "OK", "ID", "UI", "DB"}
+        for i, kind, para in self.iter_kind("body"):
+            t = para.text or ""
+            if len(t.strip()) < 24 or self.kinds[i][0] == "code":
+                continue
+            for m in re.finditer(r"\b([A-Z]{2,6})\b", t):
+                w = m.group(1)
+                if w in seen or w in skip_words:
+                    continue
+                seen[w] = i
+                after = t[m.end():m.end() + 24]
+                if "（" not in after and "(" not in after:
+                    self.add("ST-39", SUGGEST, self.para_label(i),
+                             f"缩略语“{w}”首次出现未见括号全称",
+                             "校教务〔2026〕36号：外文缩写首次出现应在括号内注明完整外文全称及中文释义",
+                             f"改为“{w}(Full Name，中文名)”", para)
+                    cnt += 1
+                    break
+            if cnt >= 2:
+                break
+
     def _table_borders(self, table):
         info = {}
         tblPr = table._element.find(qn("w:tblPr"))
@@ -1336,11 +1515,13 @@ class Checker:
                          "GB/T 7714-2015 要求著录年、卷(期)、起止页码", "补年份/卷期/页码", para)
         if total < 10:
             self.add("RF-04", ERROR, "参考文献列表", f"参考文献仅 {total} 篇，少于 10 篇",
-                     "学院惯例：≥10 篇，其中外文≥2 篇", "补充文献（优先近5年、含外文）", entries[0][1])
+                     "校教务〔2026〕36号：参考文献总数不少于 10 篇，其中外文不少于 2 篇",
+                     "补充文献（优先近5年、含外文）", entries[0][1])
         if foreign < 2:
-            self.add("RF-05", WARNING, "参考文献列表",
-                     f"外文文献约 {foreign} 篇（按中文少于3字判定），建议≥2 篇",
-                     "学院惯例：外文文献≥2 篇", "补充英文期刊/会议论文", entries[0][1])
+            self.add("RF-05", ERROR, "参考文献列表",
+                     f"外文文献约 {foreign} 篇（按中文少于3字判定），少于 2 篇",
+                     "校教务〔2026〕36号：外文文献不少于 2 篇",
+                     "补充英文期刊/会议论文", entries[0][1])
 
         cited = set()
         for i, kind, para in self.iter_kind("body", "heading1", "heading2", "heading3"):
@@ -2123,6 +2304,7 @@ class Checker:
         self.check_short_year()
         self.check_table_same_as_above()
         self.check_appendix_caption_number()
+        self.check_school_gaps()
         self.check_elements()
         self.findings.sort(key=lambda f: LEVEL_ORDER.get(f.level, 9))
         return self.findings
@@ -2135,9 +2317,9 @@ class Checker:
 
 # 这些检查项同类问题可能很多，批注条数按 --max-per-code 限制；其余项每条都批注
 CAPPED_CODES = {
-    "FT-05", "FT-06", "FT-07", "FT-08", "FT-09", "FT-10", "FT-11", "FT-16",
-    "FG-02", "FG-03", "FG-05", "FG-08", "FG-10", "FG-11", "FG-13", "FG-15",
-    "RF-02", "RF-03", "ST-09", "ST-16",
+    "FT-05", "FT-06", "FT-07", "FT-08", "FT-09", "FT-10", "FT-11", "FT-16", "FT-18",
+    "FG-02", "FG-03", "FG-05", "FG-08", "FG-10", "FG-11", "FG-13", "FG-15", "FG-23", "FG-24",
+    "RF-02", "RF-03", "RF-08", "RF-09", "ST-09", "ST-16", "ST-36", "ST-37", "ST-38", "ST-39", "ST-40",
 }
 
 
