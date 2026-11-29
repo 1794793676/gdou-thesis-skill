@@ -44,6 +44,8 @@ LEVEL_ORDER = {ERROR: 0, WARNING: 1, SUGGEST: 2, INFO: 3}
 EXPECT = {
     "page": {"w": 21.0, "h": 29.7, "top": 2.5, "bottom": 2.5, "left": 2.5, "right": 2.0, "gutter": 0.5},
     "year": "2027",  # 本届届次：封面与页眉都要写成“2027届”
+    "words_main": 10000,  # 校教务〔2026〕36号：工学·计算机类正文主体 ≥1 万字
+    "words_abstract": (300, 500),
     "h1": {"east": "黑体", "size": 14.0, "line_pt": 20.0},
     "h2": {"east": "黑体", "size": 14.0, "line_pt": 20.0},
     "h3": {"east": "黑体", "size": 12.0, "line_pt": 20.0},
@@ -73,6 +75,13 @@ RE_CODE_HINT = re.compile(
     re.IGNORECASE
 )
 RE_CODE_PUNCT = re.compile(r"//|/\*|[{};=<>]|::|->|\(\s*\)|\[\s*\]")
+
+# 校教务〔2026〕36号：分述序号后用标点、年份简写、“同上/同左”
+RE_CIRCLED = re.compile(r"[⑴⑵⑶⑷⑸⑹⑺⑻⑼⑽①②③④⑤⑥⑦⑧⑨⑩]\s*[，。；：、,.;:]")
+RE_SHORT_YEAR = re.compile(r"(?<![\d（(])(\d{2})\s*年(?!代|级|度?)")
+RE_SAME_AS_ABOVE = re.compile(r"同上|同左|〃")
+RE_HEADING_TITLE_PUNCT = re.compile(r"[。；：，,;:]$")
+RE_HEADING_CN_NUM = re.compile(r"^\s*(?:[一二三四五六七八九十]+、|[（(][一二三四五六七八九十]+[）)])")
 
 # 软件工程必备图表（图题关键词 → 要素名）
 REQUIRED_FIGURES = OrderedDict([
@@ -497,7 +506,8 @@ def classify_paragraphs(ctx):
 
 
 class Checker:
-    def __init__(self, path, numbering="dot", strict=False, year=None):
+    def __init__(self, path, numbering="dot", strict=False, year=None, min_words=None,
+                 school_rules=False):
         self.path = Path(path)
         self.doc = Document(str(self.path))
         self.ctx = DocContext(self.doc)
@@ -507,6 +517,9 @@ class Checker:
         self.numbering = numbering
         self.strict = strict
         self.year = str(year or EXPECT["year"])
+        self.min_words = int(min_words or EXPECT["words_main"])
+        # 校教务〔2026〕36号 相关检查默认关闭，等用户确认标准后再打开（--school-2026）
+        self.school_rules = bool(school_rules)
         self._seen = set()
         # 封面（第1节）与原创性声明区间：不做正文字体/行距检查
         self.cover_sec = 0
@@ -1707,6 +1720,13 @@ class Checker:
                 self.add("ST-26", WARNING, f"封面·{role}",
                          "；".join(problems), basis,
                          f"按模板设置：{basis}", p)
+            if role == "中文题目" and self.school_rules:
+                n = len(re.sub(r"\s+", "", p.text or ""))
+                if n > 30:
+                    self.add("ST-28", WARNING, f"封面·中文题目（{n} 字）",
+                             f"论文题目 {n} 个字，超过 30 字",
+                             "校教务〔2026〕36号：标题字数一般不宜超过 30 个字，必要时用主标题+副标题",
+                             "压缩题目，或拆成主标题与副标题", p)
         # 个人信息行：仿宋 小三
         for idx, p in paras:
             t = (p.text or "").strip()
@@ -1863,6 +1883,201 @@ class Checker:
                      "设计类模板采用点号（图 2.1）；若学院要求连字符，请统一全文",
                      anchor)
 
+    # ---------------- 校教务〔2026〕36号：新增检查 ----------------
+    def _section_blocks(self, role):
+        secs = [s for s, r in self.section_roles().items() if r == role]
+        out = []
+        for i, s in sorted(self.ctx.section_of.items()):
+            if s in secs:
+                out.append((i, self.ctx.blocks[i]))
+        return out
+
+    def _count_cjk(self, text):
+        return len(RE_CJK.findall(text or ""))
+
+    def check_heading_style_rules(self):
+        """FT-17 标题层级写法与末尾标点；FG-21 标题上使用引文标注。"""
+        for i, kind, para in self.iter_kind("heading1", "heading2", "heading3"):
+            text = (para.text or "").strip()
+            if not text:
+                continue
+            label = self.para_label(i)
+            if RE_HEADING_TITLE_PUNCT.search(text):
+                self.add("FT-17", WARNING, label,
+                         f"标题末尾带标点：…{text[-6:]}",
+                         "校教务〔2026〕36号：标题末尾不加标点",
+                         "删除标题末尾的句号/冒号/顿号", para)
+            if RE_HEADING_CN_NUM.match(text):
+                self.add("FT-17", WARNING, label,
+                         f"标题用了中文序号：{text[:12]}",
+                         "校教务〔2026〕36号：章节用阿拉伯数字分级编号 1 / 1.1 / 1.1.1",
+                         "改为阿拉伯数字编号（1、1.1、1.1.1）", para)
+            if RE_CITATION.search(text):
+                self.add("FG-21", ERROR, label,
+                         "标题上使用了引文标注 [n]",
+                         "校教务〔2026〕36号：各级标题上不得使用引文标注",
+                         "把该引文移到正文对应句子处", para)
+
+    def check_abstract_length(self):
+        """ST-29 中文摘要 300~500 字；ST-30 设计总说明 ≥500 字。"""
+        texts = [(i, o) for i, k, o in self.iter_kind("heading1", "heading2") if hasattr(o, "text")]
+        for idx, (i, head) in enumerate(texts):
+            name = re.sub(r"\s+", "", head.text or "")
+            if name not in ("摘要", "设计总说明"):
+                continue
+            end = texts[idx + 1][0] if idx + 1 < len(texts) else len(self.ctx.blocks)
+            body = []
+            for j in range(i + 1, end):
+                block = self.ctx.blocks[j]
+                if not hasattr(block, "text"):
+                    continue
+                t = (block.text or "").strip()
+                if t.startswith("关键词") or t.lower().startswith("key"):
+                    break
+                body.append(t)
+            n = self._count_cjk(" ".join(body))
+            if name == "摘要" and not (300 <= n <= 500):
+                self.add("ST-29", WARNING, f"{name}（{n} 字）",
+                         f"中文摘要 {n} 字，要求 300~500 字",
+                         "校教务〔2026〕36号：摘要通常 300~500 个汉字",
+                         "压缩或补充到 300~500 字", head)
+            if name == "设计总说明" and n < 500:
+                self.add("ST-30", WARNING, f"{name}（{n} 字）",
+                         f"设计总说明 {n} 字，要求不少于 500 字",
+                         "校教务〔2026〕36号：设计总说明中文字数不少于 500 字",
+                         "补写设计任务来源、设计标准、设计原则与主要技术资料", head)
+
+    def check_body_words(self, min_words=10000):
+        """ST-32 正文主体字数（绪论→结论），工学·计算机类 ≥1 万字。"""
+        h1 = [(i, (o.text or "").strip()) for i, k, o in self.iter_kind("heading1")]
+        start = None
+        for i, t in h1:
+            flat = re.sub(r"\s+", "", t)
+            if re.match(r"^(第?[一二三四五六七八九十\d]+[章节]|[1-9]\s|绪论|引言)", t) or "绪论" in flat or "引言" in flat:
+                start = i
+                break
+        if start is None:
+            return
+        end = len(self.ctx.blocks)
+        for i, t in h1:
+            if i > start and re.sub(r"\s+", "", t) in ("参考文献", "致谢", "鸣谢", "附录"):
+                end = i
+                break
+        cjk = 0
+        for j in range(start, end):
+            block = self.ctx.blocks[j]
+            if hasattr(block, "text"):
+                cjk += self._count_cjk(block.text)
+            else:
+                try:
+                    for row in block.rows:
+                        for cell in row.cells:
+                            cjk += self._count_cjk(cell.text)
+                except Exception:
+                    pass
+        self.stats["正文主体字数"] = cjk
+        if cjk < min_words:
+            self.add("ST-32", WARNING, "正文主体",
+                     f"正文主体约 {cjk} 字，少于 {min_words} 字",
+                     "校教务〔2026〕36号：工学·计算机类设计说明书不少于 1 万字（绪论→结论，不含摘要/目录/文献/致谢/附录）",
+                     f"补足至 {min_words} 字以上", self.ctx.blocks[start])
+
+    def check_circled_numbering(self):
+        """ST-31 分述序号（⑴①…）后不应紧跟标点。"""
+        for i, kind, para in self.iter_kind("body"):
+            t = (para.text or "").strip()
+            m = RE_CIRCLED.search(t)
+            if m:
+                self.add("ST-31", SUGGEST, self.para_label(i),
+                         f"分述序号后带标点：“{m.group(0)}”",
+                         "校教务〔2026〕36号：⑴⑵⑶ 或 ①②③ 等序号后不加任何标点，直接书写内容",
+                         "删掉序号后的标点", para)
+                break
+
+    def check_short_year(self):
+        """ST-33 年份不得简写（99年）。"""
+        hits = []
+        for i, kind, para in self.iter_kind("body"):
+            for m in RE_SHORT_YEAR.finditer(para.text or ""):
+                if m.group(1)[0] in "01" or True:
+                    hits.append((i, para, m.group(0)))
+                    break
+        for i, para, frag in hits[:3]:
+            self.add("ST-33", WARNING, self.para_label(i),
+                     f"年份疑似简写：“{frag}”",
+                     "校教务〔2026〕36号：年份必须写全数（1999 年不能写成 99 年）",
+                     "改为四位年份", para)
+
+    def check_thanks_appendix_font(self):
+        """FT-22 致谢、附录正文：宋体五号、固定 20 磅。"""
+        for role, label in (("thanks", "致谢"), ("appendix", "附录")):
+            for i, block in self._section_blocks(role):
+                if not hasattr(block, "text"):
+                    continue
+                text = (block.text or "").strip()
+                if len(text) < 12:
+                    continue
+                if self.kinds[i][0].startswith("heading"):
+                    continue
+                sizes, fonts = set(), set()
+                for r in block.runs:
+                    if not r.text.strip():
+                        continue
+                    f = self.ctx.run_font(r, block)
+                    if f.get("size"):
+                        sizes.add(f["size"])
+                    if f.get("east") and RE_CJK.search(r.text):
+                        fonts.add(f["east"])
+                bad_size = sorted(s for s in sizes if abs(s - 10.5) > 0.3)
+                bad_font = sorted(f for f in fonts if f not in ("宋体", "宋体-简", "仿宋", "仿宋_GB2312"))
+                if bad_size or bad_font:
+                    self.add("FT-22", WARNING, self.para_label(i),
+                             "；".join([x for x in [
+                                 f"字号为 {','.join(f'{s:g}' for s in bad_size)}pt" if bad_size else "",
+                                 f"字体为 {','.join(bad_font)}" if bad_font else "",
+                             ] if x]) + "（应为宋体五号 10.5pt）",
+                             f"校教务〔2026〕36号：{label}正文采用宋体五号、行距固定值 20 磅",
+                             "改为宋体五号", block)
+                    break
+
+    def check_table_same_as_above(self):
+        """FG-20 表内不得使用“同上/同左”。"""
+        for i, (kind, obj) in self.kinds.items():
+            if kind != "table":
+                continue
+            try:
+                for row in obj.rows:
+                    for cell in row.cells:
+                        if RE_SAME_AS_ABOVE.search(cell.text or ""):
+                            self.add("FG-20", WARNING, f"第{i + 1}个块（表格）",
+                                     f"表内出现“{RE_SAME_AS_ABOVE.search(cell.text).group(0)}”",
+                                     "校教务〔2026〕36号：相邻栏内容相同时应重新填写，不得用“同上”“同左”",
+                                     "把重复内容具体写出来",
+                                     obj.rows[0].cells[0].paragraphs[0])
+                            raise StopIteration
+            except StopIteration:
+                continue
+            except Exception:
+                continue
+
+    def check_appendix_caption_number(self):
+        """FG-22 附录内图表编号应带附录字母（图A1 或 图A.1）。"""
+        secs = [s for s, r in self.section_roles().items() if r == "appendix"]
+        if not secs:
+            return
+        for kind in ("fig_caption", "tab_caption"):
+            for i, k, para in self.iter_kind(kind):
+                if self.ctx.section_of.get(i, 0) not in secs:
+                    continue
+                m = RE_CAPTION.match((para.text or "").strip())
+                if not m:
+                    continue
+                if m.group(2).isdigit():
+                    self.add("FG-22", WARNING, self.para_label(i),
+                             f"附录内的{ m.group(1) }编号用了正文式“{m.group(1)}{m.group(2)}.{m.group(4)}”",
+                             "校教务〔2026〕36号：附录内图表按附录字母编号（图A1、表A1、公式(A1)）",
+                             f"改为“{m.group(1)}A1”这类带附录字母的编号", para)
+
     def run(self):
         self.check_page()
         self.check_headers()
@@ -1883,6 +2098,15 @@ class Checker:
         self.check_placeholders()
         self.check_code()
         self.check_word_count()
+        if self.school_rules:  # 校教务〔2026〕36号 相关检查：默认关闭
+            self.check_heading_style_rules()
+            self.check_abstract_length()
+            self.check_body_words(self.min_words)
+            self.check_circled_numbering()
+            self.check_short_year()
+            self.check_thanks_appendix_font()
+            self.check_table_same_as_above()
+            self.check_appendix_caption_number()
         self.check_elements()
         self.findings.sort(key=lambda f: LEVEL_ORDER.get(f.level, 9))
         return self.findings
@@ -1990,6 +2214,12 @@ def main(argv=None):
                     help="图表编号：dot=图2.1「章号.序号」（默认，官方模板）；hyphen=图2-1；auto=不判错")
     ap.add_argument("--year", default=EXPECT["year"],
                     help=f"本届届次（封面/页眉应为“YYYY届”），默认 {EXPECT['year']}；明年换数字即可")
+    ap.add_argument("--min-words", type=int, default=EXPECT["words_main"],
+                    help=f"正文主体最少字数，默认 {EXPECT['words_main']}（工学·计算机类）；"
+                         "其他门类可用 8000 或 7000")
+    ap.add_argument("--school-2026", action="store_true",
+                    help="启用「校教务〔2026〕36号」相关检查（摘要/正文字数、致谢附录五号、附录编号、"
+                         "表内同上、标题带引文、分述序号标点、年份简写等）。默认关闭，待标准确认")
     ap.add_argument("--strict", action="store_true", help="把“建议”升级为 WARNING")
     ap.add_argument("--max-per-code", type=int, default=4, help="同一检查项最多批注几条")
     args = ap.parse_args(argv)
@@ -1998,7 +2228,9 @@ def main(argv=None):
         safe_print("仅支持 .docx；请先用 Word 另存为 .docx")
         return 2
 
-    checker = Checker(args.input, numbering=args.numbering, strict=args.strict, year=args.year)
+    checker = Checker(args.input, numbering=args.numbering, strict=args.strict,
+                      year=args.year, min_words=args.min_words,
+                      school_rules=args.school_2026)
     findings = checker.run()
     err = sum(1 for f in findings if f.level == ERROR)
     warn = sum(1 for f in findings if f.level == WARNING)
