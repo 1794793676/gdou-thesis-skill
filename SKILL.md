@@ -1,10 +1,14 @@
 ---
 name: gdou-thesis-design-format
-description: 广东海洋大学本科生毕业设计（设计类，软件工程专业）格式审查与规范化。检查 .docx 的封面、原创性声明、页面、字体段落、图表公式、参考文献、页码页眉等格式项，并按软件工程毕业设计规范在 Word 对应位置写入批注建议，输出 Markdown/JSON 检查报告与带批注的 docx。
-version: 2.0
+description: 广东海洋大学本科生毕业设计（设计类，软件工程专业）格式审查与规范化。检查 .docx 的封面、原创性声明、页面、字体段落、图表公式、参考文献、页码页眉等格式项，并按软件工程毕业设计规范在 Word 对应位置写入批注建议，输出 Markdown/JSON 检查报告与带批注的 docx。当用户要求检查、修改或生成广东海洋大学毕业设计论文，或提到格式规范、批注、图表编号、参考文献格式时使用。
 ---
 
 # gdou-thesis-design-format
+
+## 路径约定
+
+本文件中出现的 `references/`、`scripts/`、`assets/` 均**相对于本 Skill 所在目录**（即 `skill` 工具返回的 Base directory），不是当前工作目录。
+运行脚本时用绝对路径调用，例如 `<base>/scripts/check_format.py`；输出文件写到用户的工作目录。
 
 ## 描述
 

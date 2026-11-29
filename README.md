@@ -7,7 +7,7 @@
 
 | 路径 | 说明 |
 | --- | --- |
-| `skill.md` | Skill 入口：触发条件、执行流程、参数、约束、已知局限 |
+| `SKILL.md` | Skill 入口：触发条件、执行流程、参数、约束、已知局限 |
 | `references/format-spec.md` | 官方《设计类》格式规范（页面/封面/声明/摘要/目录/标题/正文/图表/公式/参考文献/页码） |
 | `references/software-engineering.md` | 软件工程专业补充（章节骨架、必备图表、代码规范） |
 | `references/report-elements.md` | 各章内容要素清单（只缺才批注） |
@@ -30,6 +30,28 @@ python scripts/check_format.py 论文.docx \
 - `--year`：本届届次，默认 `2027`；明年改成 2028
 - `--strict`：把“建议”升级为 WARNING
 - 退出码：`0` 无 ERROR；`1` 有 ERROR；`2` 文件类型不对
+
+## 在 DSH 里安装
+
+DSH 只从固定的几个目录扫描 skill：
+
+| 优先级 | 来源 | 路径 |
+| --- | --- | --- |
+| 100 | project-dsh | `<项目根>/.dsh/skills` |
+| 400 | user-dsh | `~/.dsh/skills`（= `C:\Users\Yue\.dsh\skills`） |
+| 500 | user-agents | `~/.agents/skills` |
+
+安装 = 把本仓库的 `SKILL.md` + `references/` + `scripts/` + `assets/` 复制到
+`~/.dsh/skills/gdou-thesis-design-format/`，目录里必须有 `SKILL.md`（大写），
+frontmatter 至少包含 `name` 与 `description`。装好后新开会话即可在 skill 目录里看到它。
+
+```powershell
+$dst = "$env:USERPROFILE\.dsh\skills\gdou-thesis-design-format"
+New-Item -ItemType Directory -Force $dst | Out-Null
+Copy-Item .\SKILL.md, .\references, .\scripts, .\assets -Destination $dst -Recurse -Force
+```
+
+更新：改完本仓库后重新执行上面的复制（或直接 `git pull` 到该目录的拷贝）。
 
 ## 版本管理（回退）
 
