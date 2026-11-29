@@ -1414,6 +1414,7 @@ class Checker:
     def check_part_headings(self):
         wanted = OrderedDict([
             ("设计总说明", "设计总说明"), ("introduction", "英文设计总说明"),
+            ("abstract", "英文摘要（应改为 INTRODUCTION）"), ("摘要", "中文摘要（应改为 设计总说明）"),
             ("目录", "目录"), ("参考文献", "参考文献"),
             ("致谢", "致谢"), ("鸣谢", "致谢（模板用“致谢”，不是“鸣谢”）"),
             ("附录", "附录"), ("原创性声明", "原创性声明"),
@@ -1442,6 +1443,12 @@ class Checker:
                          "模板用“致 谢”，本文写成“鸣  谢”",
                          "格式模板与页眉均为“致 谢”",
                          "改成“致  谢”，并把页眉、目录一并更新", obj)
+            if key in ("摘要", "abstract"):
+                right = "设计总说明" if key == "摘要" else "INTRODUCTION"
+                self.add("ST-34", WARNING, self.para_label(i),
+                         f"用了“{obj.text.strip()[:12]}”作{'中文' if key == '摘要' else '英文'}摘要标题",
+                         f"已确认的标准：摘要标题只认“设计总说明 / INTRODUCTION”，不用“摘要 / ABSTRACT”",
+                         f"标题改为“{right}”（目录、页眉一并改）", obj)
 
     # ---------------- ST：目录条目格式 ----------------
     def check_toc_format(self):
