@@ -213,6 +213,14 @@ def safe_print(*args):
 # --------------------------------------------------------------------------------------
 
 
+def _flag(rpr, tag):
+    """读取 <w:b/> / <w:caps/> 这类开关属性：元素存在且 val 不是 0/false/off 即为真。"""
+    el = rpr.find(qn("w:" + tag))
+    if el is None:
+        return None
+    return el.get(qn("w:val")) not in ("0", "false", "off")
+
+
 def _rpr_fonts(rpr):
     out = {}
     if rpr is None:
@@ -231,9 +239,15 @@ def _rpr_fonts(rpr):
             out["size"] = int(sz.get(qn("w:val"))) / 2.0
         except ValueError:
             pass
-    b = rpr.find(qn("w:b"))
+    b = _flag(rpr, "b")
     if b is not None:
-        out["bold"] = (b.get(qn("w:val")) not in ("0", "false", "off"))
+        out["bold"] = b
+    caps = _flag(rpr, "caps")
+    if caps is not None:
+        out["caps"] = caps
+    small = _flag(rpr, "smallCaps")
+    if small is not None:
+        out["small_caps"] = small
     color = rpr.find(qn("w:color"))
     if color is not None:
         val = (color.get(qn("w:val")) or "").upper()
@@ -795,10 +809,13 @@ class Checker:
             special = self._special_heading(text) if lvl == 1 else None
             exp_size = special["size"] if special else EXPECT[f"h{lvl}"]["size"]
             fonts, ascii_fonts, sizes = set(), set(), set()
+            caps_on = False
             for r in para.runs:
                 if not r.text.strip():
                     continue
                 f = self.ctx.run_font(r, para)
+                if f.get("caps") or f.get("small_caps"):
+                    caps_on = True
                 if f.get("east"):
                     fonts.add(f["east"])
                 if f.get("ascii"):
@@ -836,11 +853,13 @@ class Checker:
                              f"“{text[:14]}”标题未居中",
                              "设计总说明 / INTRODUCTION / 目录 / 参考文献 / 致谢 / 附录 标题均须居中",
                              "段落→对齐方式→居中", para)
-                if special.get("upper") and text != text.upper():
+                # 全大写：文本本身大写，或用了“全部大写/小型大写”字符格式（w:caps / w:smallCaps），
+                # 后者在 XML 里仍是小写文本，但 Word 显示为大写，不能判错
+                if special.get("upper") and text != text.upper() and not caps_on:
                     self.add("FT-14", WARNING, label,
-                             "英文设计总说明标题不是全大写",
+                             "英文设计总说明标题不是全大写（也没用“全部大写”字符格式）",
                              "英文设计总说明标题应写作 INTRODUCTION（全大写、小三、加粗、居中）",
-                             "改为 INTRODUCTION", para)
+                             "改为 INTRODUCTION，或用“字体→全部大写”", para)
                 if special.get("bold"):
                     firsts = [r for r in para.runs if r.text.strip()][:1]
                     if firsts and firsts[0].bold is False:
