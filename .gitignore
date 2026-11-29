@@ -1,0 +1,19 @@
+# 临时/中间产物
+*.log
+_qa/
+~$*.docx
+~$*.xlsx
+*.tmp
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# 系统
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# 需要时再纳入版本管理的生成物（默认保留 examples/out 作为演示样例）
+# examples/out/*.json
