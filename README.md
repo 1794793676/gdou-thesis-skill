@@ -38,7 +38,7 @@ DSH 只从固定的几个目录扫描 skill：
 | 优先级 | 来源 | 路径 |
 | --- | --- | --- |
 | 100 | project-dsh | `<项目根>/.dsh/skills` |
-| 400 | user-dsh | `~/.dsh/skills`（= `C:\Users\Yue\.dsh\skills`） |
+| 400 | user-dsh | `~/.dsh/skills` |
 | 500 | user-agents | `~/.agents/skills` |
 
 安装 = 把本仓库的 `SKILL.md` + `references/` + `scripts/` + `assets/` 复制到
