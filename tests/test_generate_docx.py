@@ -5,6 +5,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from shutil import which
 
 from docx import Document
 from docx.oxml.ns import qn
@@ -96,6 +97,12 @@ class GenerateDocxTest(unittest.TestCase):
             self.assertNotIn("PAGE", doc.sections[i].footer._element.xml)
         for i in (2, 3, 5, 6, 7, 8):
             self.assertIn("PAGE", doc.sections[i].even_page_footer._element.xml)
+        for i, label in [(2, "设计总说明"), (3, "INTRODUCTION"), (4, "目  录"),
+                         (6, "参考文献"), (7, "致  谢"), (8, "附  录")]:
+            section = doc.sections[i]
+            self.assertTrue(section.different_first_page_header_footer)
+            self.assertEqual(section.first_page_header.paragraphs[0].text, label)
+            self.assertEqual("PAGE" in section.first_page_footer._element.xml, i != 4)
         for i, fmt, start in [(2, "upperRoman", "1"), (3, "upperRoman", None),
                               (5, "decimal", "1"), (6, "decimal", None)]:
             number = doc.sections[i]._sectPr.find(qn("w:pgNumType"))
@@ -122,6 +129,47 @@ class GenerateDocxTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("chapters[0].blocks[4].rows[0]", result.stderr)
         self.assertFalse(self.output.exists())
+
+    def test_table_of_figures_cannot_replace_main_contents(self):
+        self.assertEqual(self.run_generator(thesis()).returncode, 0)
+        doc = Document(self.output)
+        code = doc.element.xpath(".//w:instrText[contains(., 'TOC')]")[0]
+        code.text = r' TOC \c "Figure" '
+        doc.save(self.output)
+        check = subprocess.run(
+            [sys.executable, str(SCRIPTS / "check_format.py"), str(self.output), "--year", "2028"],
+            cwd=ROOT, capture_output=True, text=True,
+        )
+        self.assertEqual(check.returncode, 1, check.stdout + check.stderr)
+        self.assertIn("[X] ST-07", check.stdout)
+        self.assertNotIn("目录域待更新", check.stdout)
+
+    @unittest.skipUnless(which("soffice") and which("pdftotext"), "needs LibreOffice and pdftotext")
+    def test_long_titles_keep_cover_on_one_page(self):
+        data = thesis()
+        data["cover"].update(
+            title_cn="基于机器学习的海洋生态环境数据智能分析预测管理平台设计与实现",
+            subtitle_cn="以广东海洋大学海洋生态环境综合数据管理平台为例",
+            title_en="Design and Implementation of an Intelligent Marine Ecological Environment "
+                     "Data Analysis, Prediction, and Management Platform Based on Machine Learning",
+            college="计算机科学与技术学院",
+            class_name="软件工程创新实验班",
+        )
+        self.assertEqual(self.run_generator(data).returncode, 0)
+        subprocess.run(
+            ["soffice", f"-env:UserInstallation={(self.path / 'lo-profile').as_uri()}",
+             "--headless", "--convert-to", "pdf", "--outdir", str(self.path), str(self.output)],
+            check=True, capture_output=True, timeout=45,
+        )
+        pdf = self.output.with_suffix(".pdf")
+        text = subprocess.check_output(
+            ["pdftotext", "-f", "1", "-l", "4", str(pdf), "-"], text=True,
+        )
+        pages = ["".join(page.split()) for page in text.split("\f")]
+        self.assertIn("2028年5月", pages[0])
+        self.assertIn("原创性声明", pages[1])
+        self.assertTrue(pages[3].startswith("INTRODUCTION"), pages[3])
+        self.assertTrue(pages[3].endswith("II"), pages[3])
 
     def test_missing_image_does_not_overwrite_and_optional_parts_can_be_omitted(self):
         data = thesis()

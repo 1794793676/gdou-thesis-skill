@@ -457,6 +457,7 @@ def has_toc_field(paragraph):
     instructions = paragraph._p.xpath(".//w:instrText/text()")
     simple_fields = paragraph._p.xpath(".//w:fldSimple/@w:instr")
     return any(re.match(r"^\s*TOC(?:\s|$)", code, re.I)
+               and not re.search(r"\s\\[ac](?:\s|$)", code, re.I)
                for code in ["".join(instructions), *simple_fields])
 
 
@@ -548,8 +549,10 @@ class Checker:
         self.path = Path(path)
         self.doc = Document(str(self.path))
         self.ctx = DocContext(self.doc)
+        toc_sections = {self.ctx.section_of[i] for i, p in enumerate(self.ctx.blocks)
+                        if hasattr(p, "_p") and re.sub(r"\s+", "", p.text) == "目录"}
         self.toc_fields = [i for i, p in enumerate(self.ctx.blocks)
-                           if hasattr(p, "_p") and has_toc_field(p)]
+                           if self.ctx.section_of[i] in toc_sections and hasattr(p, "_p") and has_toc_field(p)]
         self.kinds = classify_paragraphs(self.ctx)
         self.findings = []
         self.stats = OrderedDict()
@@ -667,7 +670,7 @@ class Checker:
             blob = re.sub(r"\s+", "", " ".join(texts))
             titles = {re.sub(r"\s+", "", text).lower() for text in texts}
             toc_like = sum(1 for t in texts if RE_TOC_LINE.match(t.strip()))
-            if (sec in toc_sections and "目录" in titles) or toc_like >= 3:
+            if sec in toc_sections or toc_like >= 3:
                 roles[sec] = "toc"
             elif "原创性声明" in titles or "郑重声明" in blob:
                 roles[sec] = "decl"

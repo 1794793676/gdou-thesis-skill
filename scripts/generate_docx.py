@@ -12,7 +12,7 @@ import sys
 from docx import Document
 from docx.enum.section import WD_HEADER_FOOTER, WD_SECTION
 from docx.enum.style import WD_STYLE_TYPE
-from docx.enum.table import WD_TABLE_ALIGNMENT
+from docx.enum.table import WD_ROW_HEIGHT_RULE, WD_TABLE_ALIGNMENT
 from docx.enum.text import WD_ALIGN_PARAGRAPH as Align, WD_TAB_ALIGNMENT
 from docx.image.exceptions import InvalidImageStreamError, UnexpectedEndOfFileError, UnrecognizedImageError
 from docx.opc.constants import RELATIONSHIP_TYPE as RT
@@ -37,21 +37,6 @@ def xml(tag, **attributes):
     for name, value in attributes.items():
         element.set(qn(f"w:{name}"), str(value))
     return element
-
-
-def put(parent, tag, **attributes):
-    """Set a whole property, keeping the parent element's schema order."""
-    existing = parent.find(qn(f"w:{tag}"))
-    if existing is None:
-        maker = getattr(parent, f"get_or_add_{tag}", None)
-        if maker is not None:
-            existing = maker()
-        else:
-            existing = xml(tag)
-            parent.append(existing)
-    for name, value in attributes.items():
-        existing.set(qn(f"w:{name}"), str(value))
-    return existing
 
 
 def obj(value, where):
@@ -104,7 +89,11 @@ def font(target, east="宋体", size=12, bold=False, west=WESTERN):
         fonts.attrib.pop(qn(f"w:{attr}"), None)
     for attr, value in (("ascii", west), ("hAnsi", west), ("cs", west), ("eastAsia", east)):
         fonts.set(qn(f"w:{attr}"), value)
-    put(properties, "szCs", val=int(size * 2))
+    sz_cs = properties.find(qn("w:szCs"))
+    if sz_cs is None:
+        sz_cs = xml("szCs")
+        properties.find(qn("w:sz")).addnext(sz_cs)
+    sz_cs.set(qn("w:val"), str(int(size * 2)))
 
 
 def run(paragraph, text, **style):
@@ -116,6 +105,11 @@ def run(paragraph, text, **style):
 def replace(paragraph, text, **style):
     paragraph.clear()
     return run(paragraph, text, **style)
+
+
+def cover_line_spacing(paragraph):
+    paragraph.paragraph_format.line_spacing = 1.15
+    paragraph._p.pPr.insert_element_before(xml("snapToGrid", val="0"), "w:spacing", "w:jc")
 
 
 def paragraph_format(p, align=Align.JUSTIFY, indent=0, single=False, before=0, after=0):
@@ -236,17 +230,35 @@ def cover_and_declaration(doc, cover, declaration, base):
         replace(subtitle, "——" + field(cover, "subtitle_cn", "cover").lstrip("—"), east="黑体", size=18, bold=True)
     else:
         subtitle.clear()
-    replace(english.cell(0, 0).paragraphs[0], title_en, size=16)
+    english_title = english.cell(0, 0).paragraphs[0]
+    replace(english_title, title_en, size=16)
+    # The template's 33 pt line spacing is for a single line. Retain the cell's
+    # height and fonts while allowing a real translation to wrap inside it.
+    cover_line_spacing(english_title)
 
     fields = (("student", "student_id"), ("college", "class_name"), ("major",),
               ("degree",), ("advisor", "advisor_title"), ("co_advisor", "co_advisor_title"))
     for row, keys in zip(info.rows, fields):
+        row.height = Pt(33)
+        row.height_rule = WD_ROW_HEIGHT_RULE.AT_LEAST
+        for cell in dict.fromkeys(row.cells):
+            for p in cell.paragraphs:
+                cover_line_spacing(p)
         for cell_index, key in zip((1, 3), keys):
             cell = _Cell(row._tr.tc_lst[cell_index], info)
             value = "" if key.startswith("co_") and key not in cover else field(cover, key, "cover")
             replace(cell.paragraphs[0], value, east="仿宋", size=15)
     date_paragraph = next(p for p in doc.paragraphs if re.fullmatch(r"\s*年\s*月", p.text))
-    replace(date_paragraph, f"{year} 年 {month} 月")
+    replace(date_paragraph, f"{year} 年 {month} 月", size=15)
+    # Keep the original blank separators, but leave headroom for wrapped
+    # titles and personal information instead of reserving full grid lines.
+    for element in body[body.index(english._tbl) + 1:-1]:
+        if element.tag != qn("w:p"):
+            continue
+        blank = Paragraph(element, doc)
+        if not blank.text.strip():
+            paragraph_format(blank, Align.CENTER)
+            blank.paragraph_format.line_spacing = Pt(6)
     doc.core_properties.title = title_cn
     doc.core_properties.author = cover["student"].strip()
     doc.core_properties.last_modified_by = ""
@@ -278,7 +290,12 @@ def cover_and_declaration(doc, cover, declaration, base):
 
 def new_section(doc, label=None, even_label=None, page_format=None, start=None):
     section = doc.add_section(WD_SECTION.NEW_PAGE)
-    section.different_first_page_header_footer = False
+    section_break = Paragraph(section._sectPr.getprevious(), doc)
+    paragraph_format(section_break)
+    section_break.paragraph_format.line_spacing = Pt(1)
+    # Match the marked template on section-opening pages even when their page number is even.
+    named_first_page = bool(label and label != even_label)
+    section.different_first_page_header_footer = named_first_page
     properties = section._sectPr
     for child in properties.xpath("w:pgNumType|w:docGrid"):
         properties.remove(child)
@@ -287,7 +304,12 @@ def new_section(doc, label=None, even_label=None, page_format=None, start=None):
         if start is not None:
             page_num.set(qn("w:start"), str(start))
         properties.insert_element_before(page_num, "w:cols", "w:docGrid")
-    for header, text in ((section.header, label), (section.even_page_header, even_label)):
+    headers = [(section.header, label), (section.even_page_header, even_label)]
+    footers = [section.footer, section.even_page_footer]
+    if named_first_page:
+        headers.append((section.first_page_header, label))
+        footers.append(section.first_page_footer)
+    for header, text in headers:
         header.is_linked_to_previous = False
         if text:
             p = header.paragraphs[0]
@@ -296,7 +318,7 @@ def new_section(doc, label=None, even_label=None, page_format=None, start=None):
             p._p.pPr.insert_element_before(
                 xml("pBdr"), "w:shd", "w:tabs", "w:snapToGrid", "w:spacing", "w:ind", "w:jc"
             ).append(xml("bottom", val="single", sz="4", space="1", color="000000"))
-    for footer in (section.footer, section.even_page_footer):
+    for footer in footers:
         footer.is_linked_to_previous = False
         if page_format:
             p = footer.paragraphs[0]
@@ -383,15 +405,15 @@ def write_blocks(doc, blocks, where, base, prefix, appendix=False):
         kind = block.get("type")
         if kind == "heading":
             level = block.get("level")
+            if type(level) is not int or level not in (2, 3) or (level == 3 and not second):
+                raise ValueError(f"{key}.level 应为 2 或 3，三级标题须位于二级标题之后")
             if level == 2:
                 second += 1
                 third = 0
                 number = f"{prefix}.{second}"
-            elif level == 3 and second:
+            else:
                 third += 1
                 number = f"{prefix}.{second}.{third}"
-            else:
-                raise ValueError(f"{key}.level 应为 2 或 3，三级标题须位于二级标题之后")
             heading(doc, f"{number} {title(block.get('text'), key + '.text')}", level)
         elif kind == "paragraph":
             body_paragraph(doc, string(block.get("text"), f"{key}.text"), citations=True)
