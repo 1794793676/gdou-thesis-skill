@@ -1,0 +1,49 @@
+{
+  "cover": {
+    "year": 2027,
+    "month": 5,
+    "title_cn": "实验室预约系统设计与实现",
+    "title_en": "Design and Implementation of a Laboratory Booking System",
+    "student": "演示学生",
+    "student_id": "001234",
+    "college": "演示学院",
+    "class_name": "软件一班",
+    "major": "软件工程",
+    "degree": "工学学士",
+    "advisor": "演示教师",
+    "advisor_title": "讲师"
+  },
+  "abstract_cn": {
+    "paragraphs": ["本设计以实验室预约为例，演示如何从结构化论文内容生成 Word 文档。"],
+    "keywords": ["实验室", "预约管理", "软件工程"]
+  },
+  "abstract_en": {
+    "paragraphs": ["This example demonstrates preparing a Word manuscript for a laboratory booking project."],
+    "keywords": ["laboratory", "booking management", "software engineering"]
+  },
+  "chapters": [
+    {
+      "title": "绪论",
+      "blocks": [
+        {"type": "paragraph", "text": "本章介绍系统的设计目标。"},
+        {"type": "heading", "level": 2, "text": "设计目标"},
+        {"type": "heading", "level": 3, "text": "用户角色"},
+        {"type": "paragraph", "text": "系统的角色与职责如表 1.1 所示。"},
+        {
+          "type": "table",
+          "caption": "角色与职责",
+          "headers": ["角色", "职责"],
+          "rows": [["学生", "提交预约申请"], ["管理员", "审核预约申请"]]
+        }
+      ]
+    },
+    {
+      "title": "结论",
+      "blocks": [
+        {"type": "paragraph", "text": "本示例展示了论文各部分的组织方式。"}
+      ]
+    }
+  ],
+  "references": [],
+  "acknowledgments": ["感谢指导教师。"]
+}

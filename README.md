@@ -1,10 +1,36 @@
-# 广海大毕业设计（设计类·软件工程）格式检查 Skill
+# 广海大毕业设计（设计类·软件工程）DOCX 生成与格式检查
 
-给广东海洋大学软件工程专业本科生毕业设计做**格式审查 + 批注建议**的 Skill。
-只读入 `.docx`，**只输出批注与报告，不改原文件**；本仓库用 Git 管理，可回退到任一历史版本。
+按广东海洋大学官方设计类模板，把文稿和图表生成可编辑的 Word DOCX。也可以将已有论文重新排版为新文件，
+或检查现有 DOCX 并生成 Word 批注和检查报告。支持 Codex 和 DSH。
 
 - 判定依据：`assets/` 官方《设计类》带标注版模板 + `assets/校教务〔2026〕36号.md`（校级文件，逐条确认后并入）
 - 检测项：**6 类 99 项**（详见 `references/checks.md`）
+
+## 在 Codex 中使用
+
+在 Codex 中打开本仓库，仓库内的 `.agents/skills/` 会提供 `$gdou-thesis-design-format`。
+装好依赖后，打开新会话并输入：
+
+> $gdou-thesis-design-format 用我提供的文稿、图表和参考文献，按广海大软件工程毕业设计模板生成 DOCX，运行检查并给我结果。
+
+需要给电脑上的其他项目共用时，将根目录的 `SKILL.md`、`references/`、`scripts/` 和
+`assets/` 一起放到 `~/.agents/skills/gdou-thesis-design-format/`（Windows 为
+`%USERPROFILE%\.agents\skills\gdou-thesis-design-format\`），再开一个 Codex 会话。
+
+## 生成 DOCX
+
+Codex 会把你的材料整理成 JSON，再运行生成器和检查器。也可以直接在命令行试用：
+
+```bash
+python -m pip install "python-docx>=1.2,<2"
+python scripts/generate_docx.py examples/thesis.json out/论文示例.docx
+python scripts/check_format.py out/论文示例.docx --year 2027 --report out/校验报告.md --json out/checks.json
+```
+
+生成器沿用官方封面及原创性声明，自动安排各节、页眉和页码域，并处理章节与图表编号、可编辑三线表、引文上标。
+请在 Word 中更新整个目录，让 Word 根据文档的实际分页计算目录页码。篇幅和真实参考文献等内容要求会在报告中列出。
+示例仅演示输入和排版，预期会报告参考文献和篇幅不足。生成器使用新文件路径，已有文件会保留。
+输入字段见 [生成输入说明](references/generation.md)。
 
 ## 文件结构
 
@@ -17,11 +43,14 @@
 | `references/school-2026-rules.md` | 校教务〔2026〕36号 与模板的差异、逐条确认结果 |
 | `references/checks.md` | 99 项检测清单（编号/级别/依据/实现方式/已知局限） |
 | `scripts/check_format.py` | 检查器 + Word 批注写入（依赖 python-docx ≥ 1.2） |
+| `scripts/generate_docx.py` | 根据 JSON 和官方 Word 模板生成 DOCX |
+| `references/generation.md` | 生成流程、JSON 字段和交付检查 |
+| `.agents/skills/` | Codex 仓库级 Skill 入口 |
 | `assets/` | 官方模板 `template.docx`、带标注版 PDF、校教务〔2026〕36号原文 |
 | `examples/` | 演示：带缺陷的样例论文、生成脚本、批注校验脚本 |
 | `examples/out/` | 演示输出：批注版 docx、校验报告、JSON |
 
-## 用法
+## 检查并添加批注
 
 ```bash
 python scripts/check_format.py 论文.docx \
