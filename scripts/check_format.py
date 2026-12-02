@@ -27,7 +27,7 @@ from collections import Counter, OrderedDict, defaultdict
 from pathlib import Path
 
 from docx import Document
-from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_TAB_ALIGNMENT
 from docx.oxml.ns import qn
 
 # --------------------------------------------------------------------------------------
@@ -79,6 +79,9 @@ def parse_caption(text):
 
 RE_REF_ENTRY = re.compile(r"^\s*[\[［](\d+)[\]］]")
 RE_TOC_LINE = re.compile(r"^.{2,}(\t|\.{3,}|…{2,})\s*[IVXLC\d]+\s*$")
+BODY_STYLE = "GDOU Body"
+CODE_STYLE = "GDOU Code"
+EQUATION_STYLE = "GDOU Equation"
 RE_CITATION = re.compile(r"[\[［](\d+(?:\s*[-,，、]\s*\d+)*)[\]］]")
 RE_REF_TYPE = re.compile(r"\[(J|M|C|N|D|S|P|R|A|Z|G|EB/OL|J/OL|M/OL|C/OL|D/OL|DB/OL|CP/DK)\]")
 RE_CJK = re.compile(r"[\u4e00-\u9fff]")
@@ -450,6 +453,14 @@ def heading_level(para):
     return 0
 
 
+def has_toc_field(paragraph):
+    instructions = paragraph._p.xpath(".//w:instrText/text()")
+    simple_fields = paragraph._p.xpath(".//w:fldSimple/@w:instr")
+    return any(re.match(r"^\s*TOC(?:\s|$)", code, re.I)
+               and not re.search(r"\s\\[ac](?:\s|$)", code, re.I)
+               for code in ["".join(instructions), *simple_fields])
+
+
 def looks_like_heading(para, ctx):
     text = para.text.strip()
     if not text or len(text) > 40:
@@ -473,6 +484,7 @@ def looks_like_heading(para, ctx):
 
 def classify_paragraphs(ctx):
     kinds = {}
+    explicit_styles = {BODY_STYLE: "body", CODE_STYLE: "code", EQUATION_STYLE: "equation"}
     ref_mode = False
     toc_mode = False
     for i, block in enumerate(ctx.blocks):
@@ -490,6 +502,9 @@ def classify_paragraphs(ctx):
         if "toc" in low or low.startswith("目录"):
             toc_mode = True
             kinds[i] = ("toc", para)
+            continue
+        if name in explicit_styles:
+            kinds[i] = (explicit_styles[name], para)
             continue
         h = heading_level(para) or looks_like_heading(para, ctx)
         if h:
@@ -534,6 +549,10 @@ class Checker:
         self.path = Path(path)
         self.doc = Document(str(self.path))
         self.ctx = DocContext(self.doc)
+        toc_sections = {self.ctx.section_of[i] for i, p in enumerate(self.ctx.blocks)
+                        if hasattr(p, "_p") and re.sub(r"\s+", "", p.text) == "目录"}
+        self.toc_fields = [i for i, p in enumerate(self.ctx.blocks)
+                           if self.ctx.section_of[i] in toc_sections and hasattr(p, "_p") and has_toc_field(p)]
         self.kinds = classify_paragraphs(self.ctx)
         self.findings = []
         self.stats = OrderedDict()
@@ -632,6 +651,7 @@ class Checker:
         if getattr(self, "_roles", None):
             return self._roles
         roles = {}
+        toc_sections = {self.ctx.section_of[i] for i in self.toc_fields}
         for sec in range(len(self.doc.sections)):
             texts = []
             for i, s in self.ctx.section_of.items():
@@ -648,20 +668,21 @@ class Checker:
                     except Exception:
                         pass
             blob = re.sub(r"\s+", "", " ".join(texts))
+            titles = {re.sub(r"\s+", "", text).lower() for text in texts}
             toc_like = sum(1 for t in texts if RE_TOC_LINE.match(t.strip()))
-            if toc_like >= 3:  # 目录条目（行尾带页码），必须先判，否则“设计总说明”等条名会误判成正文节
+            if sec in toc_sections or toc_like >= 3:
                 roles[sec] = "toc"
-            elif "原创性声明" in blob or "郑重声明" in blob:
+            elif "原创性声明" in titles or "郑重声明" in blob:
                 roles[sec] = "decl"
-            elif "设计总说明" in blob:
+            elif "设计总说明" in titles:
                 roles[sec] = "front_cn"
-            elif "introduction" in blob.lower():
+            elif "introduction" in titles:
                 roles[sec] = "front_en"
-            elif "参考文献" in blob:
+            elif "参考文献" in titles:
                 roles[sec] = "refs"
-            elif "致谢" in blob or "鸣谢" in blob:
+            elif titles & {"致谢", "鸣谢"}:
                 roles[sec] = "thanks"
-            elif "附录" in blob:
+            elif "附录" in titles:
                 roles[sec] = "appendix"
             elif re.search(r"^\d+", blob) or "绪论" in blob or "引言" in blob:
                 roles[sec] = "body"
@@ -806,6 +827,8 @@ class Checker:
             if n == 1:
                 continue
             txt = " ".join(p.text for p in s.header.paragraphs).strip()
+            if not txt and self.section_roles().get(n - 1) == "decl":
+                continue
             if not txt:
                 empty.append(n)
                 continue
@@ -944,7 +967,6 @@ class Checker:
             if fh is not None and i < fh and len(text) < 40:
                 continue  # 正文首页重复的论文题目行（黑体标题，不算正文）
             checked += 1
-            in_decl = False
             label = self.para_label(i)
             bad_font, bad_size = set(), set()
             for r in para.runs:
@@ -973,26 +995,27 @@ class Checker:
                 self.add("FT-06", WARNING, label,
                          f"正文字号为 {','.join(f'{s:g}' for s in sorted(bad_size))}pt，应为小四(12pt)",
                          "正文小四（12pt）", "统一为小四", para)
-            if not in_decl:
-                ls, rule = self.ctx.para_effective_line(para)
-                if ls is None:
-                    self.add("FT-07", WARNING, label, "正文行距未显式设置（沿用默认值）",
-                             "正文行距固定值20磅", "段落→行距→固定值20磅", para)
-                elif not (hasattr(ls, "pt") and abs(ls.pt - 20.0) < 0.6):
-                    self.add("FT-07", WARNING, label,
-                             f"正文行距为 {self._describe_line(ls)}，应为固定值20磅",
-                             "正文行距固定值20磅", "段落→行距→固定值20磅", para)
-                align = self.ctx.para_effective_align(para)
-                if align in (WD_ALIGN_PARAGRAPH.LEFT, WD_ALIGN_PARAGRAPH.RIGHT):
-                    self.add("FT-08", WARNING, label, "正文段落未两端对齐",
-                             "正文两端对齐、首行缩进2字符", "段落→对齐方式→两端对齐", para)
-                kind_ind, val = self.ctx.para_first_indent(para)
-                if kind_ind == "chars" and abs(val - 2.0) > 0.2:
-                    self.add("FT-08", WARNING, label, f"正文首行缩进 {val:g} 字符，应为2字符",
-                             "正文首行缩进2个字符", "段落→特殊格式→首行缩进2字符", para)
-                elif kind_ind == "pt" and val > 0 and abs(val - 24.0) > 3.0:
-                    self.add("FT-08", WARNING, label, f"正文首行缩进 {val:g} 磅，应约24磅（2字符）",
-                             "正文首行缩进2个字符", "改用“首行缩进 2 字符”", para)
+            ls, rule = self.ctx.para_effective_line(para)
+            if ls is None:
+                self.add("FT-07", WARNING, label, "正文行距未显式设置（沿用默认值）",
+                         "正文行距固定值20磅", "段落→行距→固定值20磅", para)
+            elif not (hasattr(ls, "pt") and abs(ls.pt - 20.0) < 0.6):
+                self.add("FT-07", WARNING, label,
+                         f"正文行距为 {self._describe_line(ls)}，应为固定值20磅",
+                         "正文行距固定值20磅", "段落→行距→固定值20磅", para)
+            if re.match(r"^(?:关键词\s*[：:]|Key\s*words\s*[:：])", text, re.I):
+                continue  # 关键词单独顶格排版
+            align = self.ctx.para_effective_align(para)
+            if align in (WD_ALIGN_PARAGRAPH.LEFT, WD_ALIGN_PARAGRAPH.RIGHT):
+                self.add("FT-08", WARNING, label, "正文段落未两端对齐",
+                         "正文两端对齐、首行缩进2字符", "段落→对齐方式→两端对齐", para)
+            kind_ind, val = self.ctx.para_first_indent(para)
+            if kind_ind == "chars" and abs(val - 2.0) > 0.2:
+                self.add("FT-08", WARNING, label, f"正文首行缩进 {val:g} 字符，应为2字符",
+                         "正文首行缩进2个字符", "段落→特殊格式→首行缩进2字符", para)
+            elif kind_ind == "pt" and val > 0 and abs(val - 24.0) > 3.0:
+                self.add("FT-08", WARNING, label, f"正文首行缩进 {val:g} 磅，应约24磅（2字符）",
+                         "正文首行缩进2个字符", "改用“首行缩进 2 字符”", para)
         self.stats["正文段落数"] = checked
 
     # ---------------- FG：图 ----------------
@@ -1256,7 +1279,7 @@ class Checker:
                 break
 
         # G1-3 目录独立成页（ST-35）
-        toc_lines = [i for i, (k, o) in self.kinds.items() if k == "toc"]
+        toc_lines = [i for i, (k, o) in self.kinds.items() if k == "toc"] + self.toc_fields
         if toc_lines and not any(r == "toc" for r in roles.values()):
             self.add("ST-35", WARNING, "目录",
                      "目录与前后内容在同一节/同一页，没有独立成页",
@@ -1436,16 +1459,19 @@ class Checker:
     # ---------------- EQ：公式 ----------------
     def check_formulas(self):
         count = 0
-        for i, kind, para in self.iter_kind("body"):
+        for i, kind, para in self.iter_kind("body", "equation"):
             text = (para.text or "").strip()
-            m = re.search(r"[（(]\s*([A-Z]?\d+)([\.\-])(\d+)\s*[）)]\s*$", text)
-            if not m or "=" not in text:
+            m = re.search(r"[（(]\s*([A-Z]|\d+)([\.\-])(\d+)\s*[）)]\s*$", text)
+            if not m or ("=" not in text and kind != "equation"):
                 continue
             count += 1
             if self.numbering in ("auto", "dot") and m.group(2) == "-":
                 self.add("EQ-01", WARNING, self.para_label(i), "公式编号使用了连字符",
                          "公式按章连续编号，写成（章号.序号），如（3.1）", "改为（章号.序号）", para)
-            if self.ctx.para_effective_align(para) not in (WD_ALIGN_PARAGRAPH.CENTER, None):
+            tab_alignments = {stop.alignment for stop in para.paragraph_format.tab_stops}
+            aligned_by_tabs = (para.text.startswith("\t") and para.text.count("\t") == 2
+                               and {WD_TAB_ALIGNMENT.CENTER, WD_TAB_ALIGNMENT.RIGHT} <= tab_alignments)
+            if not aligned_by_tabs and self.ctx.para_effective_align(para) not in (WD_ALIGN_PARAGRAPH.CENTER, None):
                 self.add("EQ-02", WARNING, self.para_label(i),
                          "公式段落未居中（编号应右对齐于行末）",
                          "公式居中排列，编号右对齐于行末圆括号内",
@@ -1610,8 +1636,8 @@ class Checker:
                     found[key] = (i, kind, obj)
         for key, (i, kind, obj) in found.items():
             label = wanted[key]
-            if key == "目录":
-                continue  # 目录标题本身不套“标题1”，否则会出现在目录里
+            if key in ("目录", "原创性声明"):
+                continue  # 模板目录不收录这两个标题
             if not kind.startswith("heading"):
                 self.add("ST-22", WARNING, self.para_label(i),
                          f"“{label}”用的是正文样式（不是“标题 1”），自动目录不会收录它",
@@ -1722,7 +1748,11 @@ class Checker:
         toc_lines = [i for i, (k, o) in self.kinds.items() if k == "toc"]
         heads = [(i, (o.text or "").strip()) for i, k, o in
                  self.iter_kind("heading1", "heading2", "heading3")]
-        if not toc_lines:
+        if not toc_lines and self.toc_fields:
+            self.add("ST-27", WARNING, "目录", "目录域待更新，尚无可检查的条目和页码",
+                     "目录列至三级，每项应显示实际页码",
+                     "在 Word 中右键目录 → 更新域 → 更新整个目录", self.toc_fields[0])
+        elif not toc_lines:
             self.add("ST-07", ERROR, "目录", "未检测到目录条目（“…… 1”式）",
                      "目录列至三级标题，标题“目录”黑体三号加粗居中，每项标明页码",
                      "用“引用→目录”自动生成，不要手打")
